@@ -1,0 +1,61 @@
+# Qwen3.5 9B — demo "smaller" model (cross-family vs Gemma).
+# Multimodal, arch=qwen3_5. Nearest current model to the requested "7B"
+# (Qwen3.5 lineup: 0.8/2/4/9/27/35-A3B — no 7B exists).
+# Sized for CO-HOSTING with gemma-4-31b on ONE H200 (0.22 share).
+
+[model]
+name           = "qwen3.5-9b"
+display_name   = "Qwen 3.5 9B (demo)"
+hf_repo        = "Qwen/Qwen3.5-9B"
+parameters_b   = 9
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3.5-9b"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 262144    # hybrid mamba arch, 262K max (same as verified 122B/397B)
+trust_remote_code      = true
+# CO-HOST SEMANTICS (empirically confirmed 2026-07-04): SGLang applies
+# mem_fraction_static to the FREE memory at ITS OWN start, not the whole
+# GPU. Booted second after gemma (which leaves ~50 GB free), 0.60 means
+# 0.60 x 50 GB = 30 GB budget: 17.6 GB weights + ~12 GB pools. A "small"
+# fraction here starves the SECOND model, not the first.
+gpu_memory_utilization = 0.60
+max_running_requests   = 32        # hybrid arch: 49 MB mamba state per slot
+enable_metrics         = true
+# Parsers unset for demo — verify registered names (likely qwen25-family)
+# before enabling tool calling.
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal <think> tags. Both verified on qwen3-4b before this rollout:
+# tool_call PASS (args parsed), reasoning PASS (split into reasoning_content).
+tool_call_parser       = "auto"
+reasoning_parser       = "qwen3"
+
+[resources]
+weights_gb   = 19
+min_gpus     = 1
+mem_fraction = 0.60   # of REMAINING free mem (boots second)
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "qwen3.5-9b"

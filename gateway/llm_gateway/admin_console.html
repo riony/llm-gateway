@@ -1,0 +1,481 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>llm-gateway admin</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; background:#111418; color:#d7dde4;
+         max-width: 1180px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.5rem;
+       border-bottom: 1px solid #2a3038; padding-bottom: .3rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: .6rem; }
+  th, td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid #22272e; }
+  th { color: #8b98a5; font-weight: 600; font-size: .8rem; text-transform: uppercase; }
+  tr:hover td { background: #191f26; }
+  input, select, button { background:#1b2129; color:#d7dde4; border:1px solid #2e3742;
+         border-radius: 6px; padding: .35rem .6rem; font: inherit; }
+  button { cursor: pointer; } button:hover { border-color: #4f8cc9; }
+  button.danger:hover { border-color: #c94f4f; color:#ff9c9c; }
+  .bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .8rem 0; }
+  .muted { color: #8b98a5; } .ok { color:#6fbf73; } .bad { color:#e07a7a; }
+  #tokmsg { background:#15241a; border:1px solid #2c5134; padding:.6rem .8rem;
+            border-radius:6px; margin:.6rem 0; word-break: break-all; display:none; }
+  .pill { background:#232b35; border-radius: 10px; padding: .05rem .55rem; font-size:.78rem; }
+  #err { color:#e07a7a; margin-left:.5rem; }
+  .tabs { display: flex; gap: .3rem; margin: 1rem 0; border-bottom: 2px solid #2a3038; }
+  .tab { padding: .5rem 1rem; cursor: pointer; border-radius: 6px 6px 0 0; color:#8b98a5; }
+  .tab:hover { background:#191f26; color:#d7dde4; }
+  .tab.active { background:#1b2129; color:#4f8cc9; border-bottom: 2px solid #4f8cc9; }
+  .tabpan { display: none; } .tabpan.active { display: block; }
+  .warn { color:#e0b97a; font-size:.8rem; }
+  .modal-bg { display:none; position:fixed; inset:0; background:rgba(0,0,0,.6); z-index:10; }
+  .modal { background:#1b2129; border:1px solid #2e3742; border-radius:8px; padding:1.5rem;
+           max-width: 500px; margin: 5rem auto; }
+  .modal label { display: inline-block; width: 140px; color:#8b98a5; }
+  .modal input, .modal select { margin-bottom: .5rem; width: 200px; }
+</style></head><body>
+<h1>llm-gateway <span class="muted">admin console</span></h1>
+
+<div class="bar">
+  <input id="tok" type="password" placeholder="owner or admin token (lgw_…)" size="38">
+  <button onclick="saveTok()">Connect</button>
+  <span id="who" class="muted"></span><span id="err"></span>
+</div>
+
+<div id="main" style="display:none">
+  <div class="tabs" id="tabbar">
+    <div class="tab active" onclick="showTab('overview')">Overview</div>
+    <div class="tab" id="tab-groups-btn" onclick="showTab('groups')" style="display:none">Groups</div>
+    <div class="tab" onclick="showTab('models')">Models</div>
+    <div class="tab" onclick="showTab('metrics')">Metrics</div>
+    <div class="tab" onclick="showTab('tokens')">Tokens</div>
+    <div class="tab" onclick="showTab('workers')">Workers</div>
+    <div class="tab" onclick="showTab('benchmarks')">Benchmarks</div>
+  </div>
+
+  <!-- OVERVIEW -->
+  <div class="tabpan active" id="pan-overview">
+    <h2>Group budgets (this month)</h2>
+    <table id="groups"><thead><tr><th>group</th><th>PBS project</th><th>queue</th>
+      <th>models</th><th>tokens used</th><th>budget</th></tr></thead><tbody></tbody></table>
+
+    <h2>Serving policy <span class="muted" style="font-size:.8rem">(applies to the next worker boot)</span></h2>
+    <div class="bar">
+      group <select id="sgroup" onchange="fillServing()"></select>
+      idle-timeout (min, 0 = never) <input id="sidle" type="number" min="0" style="width:5rem">
+      walltime <input id="swall" placeholder="model default" size="9" title="HH:MM:SS; empty = each model TOML's own value">
+      placement <select id="splace">
+        <option value="separate">separate — one job per model</option>
+        <option value="cohost">cohost — one job, shared GPU</option>
+      </select>
+    </div>
+    <div class="bar">perpetual (auto-renewed near walltime, never idles out):
+      <span id="sperp"></span>
+      <button onclick="saveServing()">Save</button>
+      <span id="smsg" class="ok"></span>
+    </div>
+
+    <h2>Usage</h2>
+    <div class="bar">
+      window <select id="since"><option>24h</option><option selected>7d</option>
+        <option>30d</option><option>all</option></select>
+      group by <select id="by"><option value="user_model" selected>user / model</option>
+        <option value="user">user</option><option value="model">model</option>
+        <option value="day">day</option></select>
+      <button onclick="refresh()">Refresh</button>
+    </div>
+    <table id="usage"><thead><tr><th>key</th><th>requests</th><th>prompt tok</th>
+      <th>completion tok</th><th>cached</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <!-- GROUPS -->
+  <div class="tabpan" id="pan-groups">
+    <h2>Groups Management <span class="muted" id="groups-sa-badge"></span></h2>
+    <div class="bar"><button onclick="showCreateGroup()">+ Create Group</button></div>
+    <table id="gtable"><thead><tr><th>group</th><th>PBS project</th><th>queue</th>
+      <th>models</th><th>members</th><th>budget used</th><th></th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <!-- MODELS -->
+  <div class="tabpan" id="pan-models">
+    <h2>Models <span class="muted" style="font-size:.8rem">(backend config & overrides)</span></h2>
+    <table id="mtable"><thead><tr><th>model</th><th>backend</th><th>dtype</th><th>params</th>
+      <th>context</th><th>GPUs</th><th>TP</th><th>container</th></tr></thead><tbody></tbody></table>
+    <h2>Per-group Overrides</h2>
+    <div id="overrides-area" class="muted">Loading...</div>
+  </div>
+
+  <!-- METRICS -->
+  <div class="tabpan" id="pan-metrics">
+    <h2>Metrics Dashboard <span class="muted" style="font-size:.8rem">(last 7 days)</span></h2>
+    <div id="m-workers" class="muted">Loading...</div>
+    <h2>Usage by Model</h2>
+    <table id="m-by-model"><thead><tr><th>model</th><th>group</th><th>requests</th>
+      <th>prompt</th><th>completion</th><th>avg latency</th></tr></thead><tbody></tbody></table>
+    <h2>Usage by User</h2>
+    <table id="m-by-user"><thead><tr><th>user</th><th>group</th><th>requests</th>
+      <th>prompt</th><th>completion</th><th>avg latency</th></tr></thead><tbody></tbody></table>
+    <h2>Group Budgets</h2>
+    <table id="m-budgets"><thead><tr><th>group</th><th>used</th><th>budget</th>
+      <th>% used</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <!-- TOKENS -->
+  <div class="tabpan" id="pan-tokens">
+    <h2>Tokens</h2>
+    <div class="bar">
+      <input id="nuser" placeholder="user" size="12">
+      <input id="nlabel" placeholder="label (optional)" size="14">
+      <select id="nrole"><option value="member" selected>member</option>
+        <option value="admin">admin (TA)</option><option value="owner">owner</option></select>
+      <select id="ngroup"></select>
+      <button onclick="issueTok()">Issue token</button>
+    </div>
+    <div id="tokmsg"></div>
+    <table id="tokens"><thead><tr><th>user</th><th>label</th><th>prefix</th><th>group</th>
+      <th>role</th><th>created</th><th>status</th><th></th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <!-- WORKERS -->
+  <div class="tabpan" id="pan-workers">
+    <h2>Live workers</h2>
+    <table id="workers"><thead><tr><th>job</th><th>model</th><th>state</th>
+      <th>node</th><th>group</th><th></th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <!-- BENCHMARKS -->
+  <div class="tabpan" id="pan-benchmarks">
+    <h2>Benchmark sweep state</h2>
+    <div class="muted" style="font-size:.85rem;margin-bottom:.5rem">
+      Completed-task history from the CP0.2-synced snapshot
+      (<code>sweep-state.json</code>, lands at task-end cadence).
+      Live %/ETA for running tasks is on the workstation board.
+    </div>
+    <table id="bmark"><thead><tr><th>model</th><th>task</th><th>status</th>
+      <th>score</th><th>n/shot/conc</th><th>seconds</th><th>ts</th></tr></thead>
+      <tbody></tbody></table>
+  </div>
+</div>
+
+<!-- Create Group Modal -->
+<div class="modal-bg" id="grp-modal-bg" onclick="if(event.target===this)hideCreateGroup()">
+  <div class="modal">
+    <h2>Create New Group</h2>
+    <div><label>Group name</label><input id="grp-name" placeholder="course-102"></div>
+    <div><label>PBS project</label><input id="grp-project" placeholder="PBS_PROJECT_COURSE"></div>
+    <div><label>Queue</label><select id="grp-queue"><option>SCHEDULER_QUEUE</option><option>SCHEDULER_QUEUE_DEDICATED</option></select></div>
+    <div><label>SSH user</label><input id="grp-sshuser" value="CLUSTER_USER"></div>
+    <div><label>Max monthly tokens</label><input id="grp-budget" type="number" value="0" title="0 = unlimited"></div>
+    <div><label>Models (comma-sep)</label><input id="grp-models" placeholder="glm-5.2, qwen3.5-9b" size="30"></div>
+    <div><label>Idle timeout (min)</label><input id="grp-idle" type="number" value="60"></div>
+    <div class="bar" style="margin-top:1rem">
+      <button onclick="createGroup()">Create</button>
+      <button onclick="hideCreateGroup()">Cancel</button>
+      <span id="grp-err" class="bad"></span>
+    </div>
+  </div>
+</div>
+
+<!-- Override Editor Modal -->
+<div class="modal-bg" id="ovr-modal-bg" onclick="if(event.target===this)hideOverride()">
+  <div class="modal">
+    <h2 id="ovr-title">Set Override</h2>
+    <div id="ovr-model-info" class="muted" style="margin-bottom:.5rem"></div>
+    <div><label>max_model_len</label><input id="ovr-maxlen" placeholder="e.g. 16384"></div>
+    <div><label>gpu_memory_utilization</label><input id="ovr-gpuutil" placeholder="e.g. 0.90"></div>
+    <div><label>custom_args</label><input id="ovr-custom" placeholder="e.g. --enable-prefix-caching" size="35"></div>
+    <div class="bar" style="margin-top:1rem">
+      <button onclick="saveOverride()">Save</button>
+      <button onclick="hideOverride()">Cancel</button>
+      <span id="ovr-err" class="bad"></span>
+    </div>
+    <div class="warn" style="margin-top:.5rem">⚠ Overrides are written but not yet consumed by worker.pbs (applied: false)</div>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let GROUPS = [], IS_SA = false, OVR_MODEL = '', OVR_GROUP = '';
+const tokKey = 'lgw-admin-token';
+let TOK = localStorage.getItem(tokKey) || '';
+if (TOK) { $('tok').value = TOK; refresh(); }
+
+function hdrs() { return {'Authorization': 'Bearer ' + TOK, 'Content-Type': 'application/json'}; }
+function saveTok() { TOK = $('tok').value.trim(); localStorage.setItem(tokKey, TOK); refresh(); }
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({headers: hdrs()}, opts || {}));
+  if (!r.ok) throw new Error((await r.json().catch(()=>({}))).detail || r.status);
+  return r.json();
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function fmt(n) { return (n ?? 0).toLocaleString(); }
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.tabpan').forEach(p => p.classList.remove('active'));
+  [...$('tabbar').children].forEach(t => { if(t.textContent.toLowerCase().startsWith(name)) t.classList.add('active'); });
+  $('pan-' + name).classList.add('active');
+  if (name === 'groups') loadGroups();
+  if (name === 'models') loadModels();
+  if (name === 'metrics') loadMetrics();
+  if (name === 'benchmarks') loadBenchmarks();
+}
+
+async function refresh() {
+  $('err').textContent = '';
+  let d;
+  try { d = await api(`/v1/admin/overview?since=${$('since').value}&by=${$('by').value}`); }
+  catch (e) { $('err').textContent = e.message; $('main').style.display='none'; return; }
+  $('main').style.display = '';
+  const v = d.viewer; IS_SA = v.superadmin;
+  $('who').textContent = `${v.user} — ${v.role} of ${v.group}` + (v.superadmin ? ' (superadmin)' : '');
+  $('tab-groups-btn').style.display = v.superadmin ? '' : 'none';
+  $('groups-sa-badge').textContent = v.superadmin ? '(super admin)' : '';
+
+  GROUPS = d.groups;
+  const cur = $('sgroup').value;
+  $('sgroup').innerHTML = d.groups.map(g => `<option>${esc(g.name)}</option>`).join('');
+  if (d.groups.some(g => g.name === cur)) $('sgroup').value = cur;
+  fillServing();
+
+  $('groups').tBodies[0].innerHTML = d.groups.map(g => `<tr>
+    <td>${esc(g.name)}</td><td>${esc(g.pbs_project)}</td><td>${esc(g.queue)}</td>
+    <td>${g.models.map(m=>`<span class="pill">${esc(m)}</span>`).join(' ')}</td>
+    <td>${fmt(g.monthly_tokens_used)}</td>
+    <td>${g.monthly_token_budget ? fmt(g.monthly_token_budget) : '∞'}</td></tr>`).join('');
+
+  $('ngroup').innerHTML = (v.superadmin ? d.groups.map(g => g.name) : [v.group])
+    .map(n => `<option>${esc(n)}</option>`).join('');
+
+  $('usage').tBodies[0].innerHTML = d.usage.map(u => `<tr>
+    <td>${esc(u.k)}</td><td>${fmt(u.requests)}</td><td>${fmt(u.prompt)}</td>
+    <td>${fmt(u.completion)}</td><td>${fmt(u.cached)}</td></tr>`).join('') ||
+    '<tr><td colspan=5 class="muted">no usage in window</td></tr>';
+
+  $('tokens').tBodies[0].innerHTML = d.tokens.map(t => `<tr>
+    <td>${esc(t.user)}</td><td>${esc(t.label||'')}</td><td>${esc(t.prefix)}…</td>
+    <td>${esc(t.group)}</td><td>${esc(t.role)}</td>
+    <td class="muted">${esc((t.created_at||'').slice(0,10))}</td>
+    <td>${t.revoked_at ? '<span class="bad">revoked</span>' : '<span class="ok">active</span>'}</td>
+    <td>${t.revoked_at ? '' : `<button class="danger" onclick="revokeTok('${esc(t.prefix)}')">revoke</button>`}</td></tr>`).join('');
+
+  refreshWorkers();
+}
+async function refreshWorkers() {
+  try {
+    const w = await api('/v1/workers');
+    $('workers').tBodies[0].innerHTML = (w.workers||[]).map(x => `<tr>
+      <td>${esc(x.jobid)}</td><td>${esc(x.served_name||x.model||'')}</td>
+      <td>${esc(x.state)}</td><td>${esc(x.host)}:${esc(x.port)}</td>
+      <td>${esc(x.group||'')}</td>
+      <td><button class="danger" onclick="killWorker('${esc(x.jobid)}')">stop</button></td></tr>`).join('') ||
+      '<tr><td colspan=6 class="muted">none running</td></tr>';
+  } catch(e) {}
+}
+
+async function loadBenchmarks() {
+  try {
+    const d = await api('/v1/admin/benchmarks');
+    const models = d.models || {};
+    let rows = '';
+    for (const [m, tdata] of Object.entries(models)) {
+      const tasks = (tdata && tdata.tasks) || {};
+      for (const [t, r] of Object.entries(tasks)) {
+        if (t === 'humanevalplus' || t === 'mbppplus') continue; // stale aliases
+        let score = '<span class="muted">—</span>';
+        if (r && r.metrics && typeof r.metrics === 'object') {
+          const parts = [];
+          for (const [k, v] of Object.entries(r.metrics)) {
+            const c = k.includes('strict') ? '' : (k.includes('flexible') ? ' style="color:#9ec8ff"' : '');
+            parts.push(`<span${c}><span class="muted">${esc(k)}=</span>${esc(v)}</span>`);
+          }
+          score = parts.join('<br>');
+        } else if (r && typeof r.status === 'string' && r.status !== 'ok') {
+          // state-only row (no metrics): show seconds/error hint
+          score = `<span class="muted">${esc(r.status)}</span>`;
+        }
+        rows += `<tr><td>${esc(m)}</td><td>${esc(t)}</td><td>${esc(r.status||'')}</td>
+          <td>${score}</td><td>${r.n??'—'} / ${r.n_shot??'—'} / ${r.num_concurrent??1}</td>
+          <td>${r.seconds?r.seconds+'s':'—'}</td><td>${esc((r.ts||'').slice(0,19))}</td></tr>`;
+      }
+    }
+    $('bmark').tBodies[0].innerHTML = rows || '<tr><td colspan=7 class="muted">no benchmark state yet</td></tr>';
+  } catch(e) { $('bmark').tBodies[0].innerHTML = `<tr><td colspan=7 class="muted">${esc(e.message)}</td></tr>`; }
+}
+
+function fillServing() {
+  const g = GROUPS.find(x => x.name === $('sgroup').value);
+  if (!g) return;
+  const s = g.serving || {};
+  $('sidle').value = s.idle_timeout_minutes ?? 60;
+  $('swall').value = s.walltime || '';
+  $('swall').placeholder = `model default (max ${s.walltime_ceiling || '?'})`;
+  $('splace').value = s.placement || 'separate';
+  $('sperp').innerHTML = g.models.map(m =>
+    `<label style="margin-right:.8rem"><input type="checkbox" class="perp" value="${esc(m)}"
+      ${ (s.perpetual||[]).includes(m) ? 'checked' : '' }> ${esc(m)}</label>`).join('') ||
+    '<span class="muted">no models</span>';
+  $('smsg').textContent = '';
+}
+async function saveServing() {
+  $('smsg').textContent=''; $('err').textContent='';
+  try {
+    const perp = [...document.querySelectorAll('.perp:checked')].map(c => c.value);
+    await api('/v1/admin/serving', {method:'POST', body: JSON.stringify({
+      group: $('sgroup').value, idle_timeout_minutes: parseInt($('sidle').value||'60',10),
+      walltime: $('swall').value.trim(), placement: $('splace').value, perpetual: perp })});
+    $('smsg').textContent = 'saved — next boot uses these settings'; refresh();
+  } catch(e) { $('err').textContent = e.message; }
+}
+async function issueTok() {
+  try {
+    const d = await api('/v1/admin/tokens', {method:'POST', body: JSON.stringify({
+      user: $('nuser').value.trim(), label: $('nlabel').value.trim(),
+      role: $('nrole').value, group: $('ngroup').value })});
+    const m = $('tokmsg'); m.style.display='block';
+    m.textContent = `Token for ${d.user} (copy now — shown once): ${d.token}`;
+    refresh();
+  } catch(e) { $('err').textContent = e.message; }
+}
+async function revokeTok(prefix) {
+  if (!confirm(`Revoke ${prefix}… ?`)) return;
+  try { await api('/v1/admin/tokens/revoke', {method:'POST', body: JSON.stringify({prefix})}); refresh(); }
+  catch(e) { $('err').textContent = e.message; }
+}
+async function killWorker(jid) {
+  if (!confirm(`qdel worker ${jid}?`)) return;
+  try { await api('/v1/workers/' + encodeURIComponent(jid), {method:'DELETE'}); setTimeout(refreshWorkers, 1500); }
+  catch(e) { $('err').textContent = e.message; }
+}
+
+// ---- GROUPS TAB ----
+async function loadGroups() {
+  try {
+    const d = await api('/v1/admin/groups');
+    $('gtable').tBodies[0].innerHTML = d.groups.map(g => `<tr>
+      <td>${esc(g.name)}</td><td>${esc(g.pbs_project)}</td><td>${esc(g.queue)}</td>
+      <td>${(g.models||[]).map(m=>`<span class="pill">${esc(m)}</span>`).join(' ')}</td>
+      <td>${g.member_count||0}</td>
+      <td>${g.max_monthly_tokens ? fmt(g.monthly_tokens_used)+' / '+fmt(g.max_monthly_tokens)+' ('+g.budget_used_pct+'%)' : fmt(g.monthly_tokens_used)+' / ∞'}</td>
+      <td>${g.name === 'gateway-admin' ? '' : `<button class="danger" onclick="deleteGroup('${esc(g.name)}')">delete</button>`}</td>
+    </tr>`).join('');
+  } catch(e) { $('gtable').tBodies[0].innerHTML = `<tr><td colspan=7 class="bad">${esc(e.message)}</td></tr>`; }
+}
+function showCreateGroup() { $('grp-modal-bg').style.display='block'; $('grp-err').textContent=''; }
+function hideCreateGroup() { $('grp-modal-bg').style.display='none'; }
+async function createGroup() {
+  $('grp-err').textContent='';
+  try {
+    await api('/v1/admin/groups', {method:'POST', body: JSON.stringify({
+      name: $('grp-name').value.trim(), pbs_project: $('grp-project').value.trim(),
+      queue: $('grp-queue').value, ssh_user: $('grp-sshuser').value.trim(),
+      max_monthly_tokens: parseInt($('grp-budget').value||'0',10),
+      models: $('grp-models').value.split(',').map(s=>s.trim()).filter(Boolean),
+      idle_timeout_minutes: parseInt($('grp-idle').value||'60',10) })});
+    hideCreateGroup(); loadGroups(); refresh();
+  } catch(e) { $('grp-err').textContent = e.message; }
+}
+async function deleteGroup(name) {
+  if (!confirm(`Delete group ${name}? Revoke its tokens first.`)) return;
+  try { await api('/v1/admin/groups/'+encodeURIComponent(name), {method:'DELETE'}); loadGroups(); refresh(); }
+  catch(e) { $('err').textContent = e.message; }
+}
+
+// ---- MODELS TAB ----
+async function loadModels() {
+  try {
+    const d = await api('/v1/admin/models');
+    $('mtable').tBodies[0].innerHTML = d.models.map(m => `<tr>
+      <td>${esc(m.name)}</td><td>${esc(m.backend)}</td><td>${esc(m.dtype)}</td>
+      <td>${m.parameters_b}B</td><td>${fmt(m.max_model_len)}</td>
+      <td>${m.gpus_per_node}</td><td>${m.tensor_parallel_size}</td>
+      <td class="muted" style="font-size:.75rem">${esc((m.container||'').split('/').pop())}</td></tr>`).join('');
+
+    // Show overrides
+    let html = '';
+    const group = IS_SA ? null : (GROUPS[0]?.name || '');
+    for (const m of d.models) {
+      const ovrs = IS_SA ? (m.all_group_overrides||{}) : (m.group_overrides ? {[group]: m.group_overrides} : {});
+      const keys = Object.keys(ovrs);
+      if (keys.length) {
+        for (const g of keys) {
+          const o = ovrs[g];
+          html += `<div style="margin:.4rem 0;padding:.4rem .6rem;background:#191f26;border-radius:4px">
+            <b>${esc(m.name)}</b> / ${esc(g)} —
+            ${Object.entries(o).map(([k,v])=>`<span class="pill">${esc(k)}=${esc(v)}</span>`).join(' ')}
+            <button class="danger" style="margin-left:.5rem" onclick="clearOverride('${esc(m.name)}','${esc(g)}')">clear</button>
+            <button style="margin-left:.3rem" onclick="editOverride('${esc(m.name)}','${esc(g)}',${esc(JSON.stringify(o))})">edit</button>
+            <span class="warn"> ⚠ applied: false</span></div>`;
+        }
+      }
+    }
+    // Add "set override" buttons for each model in the caller's group
+    const myModels = (GROUPS[0]?.models || []).concat(GROUPS.flatMap(g=>g.models));
+    const uniqueModels = [...new Set(myModels)];
+    if (uniqueModels.length) {
+      html += '<div style="margin-top:.5rem"><b>Set new override:</b> ';
+      html += uniqueModels.map(m => `<button onclick="editOverride('${esc(m)}','${esc(GROUPS[0]?.name||'')}',{})">${esc(m)}</button>`).join(' ');
+      html += '</div>';
+    }
+    $('overrides-area').innerHTML = html || '<span class="muted">No overrides set. Click a model button above to create one.</span>';
+  } catch(e) { $('overrides-area').innerHTML = `<span class="bad">${esc(e.message)}</span>`; }
+}
+function editOverride(model, group, existing) {
+  OVR_MODEL = model; OVR_GROUP = group;
+  $('ovr-title').textContent = `Override: ${model} (${group})`;
+  $('ovr-model-info').textContent = `Model: ${model}, Group: ${group}`;
+  $('ovr-maxlen').value = existing.max_model_len || '';
+  $('ovr-gpuutil').value = existing.gpu_memory_utilization || '';
+  $('ovr-custom').value = existing.custom_args || '';
+  $('ovr-err').textContent='';
+  $('ovr-modal-bg').style.display='block';
+}
+function hideOverride() { $('ovr-modal-bg').style.display='none'; }
+async function saveOverride() {
+  $('ovr-err').textContent='';
+  const overrides = {};
+  if ($('ovr-maxlen').value) overrides.max_model_len = parseInt($('ovr-maxlen').value,10);
+  if ($('ovr-gpuutil').value) overrides.gpu_memory_utilization = parseFloat($('ovr-gpuutil').value);
+  if ($('ovr-custom').value) overrides.custom_args = $('ovr-custom').value.trim();
+  try {
+    await api(`/v1/admin/models/${encodeURIComponent(OVR_MODEL)}/overrides`, {method:'PUT',
+      body: JSON.stringify({group: OVR_GROUP, overrides})});
+    hideOverride(); loadModels();
+  } catch(e) { $('ovr-err').textContent = e.message; }
+}
+async function clearOverride(model, group) {
+  if (!confirm(`Clear overrides for ${model} (${group})?`)) return;
+  try {
+    await api(`/v1/admin/models/${encodeURIComponent(model)}/overrides?group=${encodeURIComponent(group)}`, {method:'DELETE'});
+    loadModels();
+  } catch(e) { $('err').textContent = e.message; }
+}
+
+// ---- METRICS TAB ----
+async function loadMetrics() {
+  try {
+    const d = await api('/v1/admin/metrics');
+    const ws = d.workers || {};
+    $('m-workers').innerHTML = `Workers: <b>${ws.total||0}</b> total (${ws.warm||0} warm, ${ws.cold||0} cold)` +
+      (ws.by_group ? ' — ' + Object.entries(ws.by_group).map(([g,n])=>`${esc(g)}: ${n}`).join(', ') : '');
+
+    $('m-by-model').tBodies[0].innerHTML = (d.usage_by_model||[]).map(r => `<tr>
+      <td>${esc(r.model)}</td><td>${esc(r.group_name||'')}</td>
+      <td>${fmt(r.requests)}</td><td>${fmt(r.prompt)}</td>
+      <td>${fmt(r.completion)}</td><td>${Math.round(r.avg_latency||0)}ms</td></tr>`).join('') ||
+      '<tr><td colspan=6 class="muted">no usage data</td></tr>';
+
+    $('m-by-user').tBodies[0].innerHTML = (d.usage_by_user||[]).map(r => `<tr>
+      <td>${esc(r.user)}</td><td>${esc(r.group_name||'')}</td>
+      <td>${fmt(r.requests)}</td><td>${fmt(r.prompt)}</td>
+      <td>${fmt(r.completion)}</td><td>${Math.round(r.avg_latency||0)}ms</td></tr>`).join('') ||
+      '<tr><td colspan=6 class="muted">no usage data</td></tr>';
+
+    $('m-budgets').tBodies[0].innerHTML = (d.groups||[]).map(g => `<tr>
+      <td>${esc(g.name)}</td><td>${fmt(g.monthly_tokens_used)}</td>
+      <td>${g.max_monthly_tokens ? fmt(g.max_monthly_tokens) : '∞'}</td>
+      <td>${g.budget_used_pct!=null ? g.budget_used_pct+'%' : '—'}</td></tr>`).join('');
+  } catch(e) {
+    $('m-workers').innerHTML = `<span class="bad">${esc(e.message)}</span>`;
+  }
+}
+</script></body></html>

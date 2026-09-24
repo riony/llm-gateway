@@ -1,0 +1,31 @@
+# HiDream-I1 Fast (17B, MIT, image). Comfy-Org repackaged: diffusion (fp8) +
+# 4 text encoders (clip_l, clip_g, t5xxl, llama) + vae. QuadrupleCLIPLoader graph.
+[model]
+name           = "hidream-i1"
+display_name   = "HiDream-I1 Fast (17B, image, MIT)"
+model_type     = "image_gen"
+weights_dir    = "/MODEL_STORE/llm-models/hidream-i1"
+
+[backend]
+name           = "comfyui"
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "120gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "hidream-i1"

@@ -1,0 +1,86 @@
+# DeepSeek-V4-Pro-0813 1.6T MoE (49B active). FP8 base + FP4 experts.
+# Official release (supersedes preview). DSpark draft is bundled in the checkpoint.
+# Downloaded 2026-08-14, 66 shards, 832G on disk (deepseek_v4, quant fp8 + expert fp4).
+#
+# VERIFIED H200 path (MODEL_CATALOG.md job 49761 2026-08-18): single 8-GPU node, TP=8,
+# --moe-runner-backend flashinfer_mxfp4 (native FP4 experts), CUDA graphs ENABLED.
+# KV fp8_e4m3. ~104 GB/GPU fits H200 141 GB. Boot ~345s first (DeepGEMM JIT).
+#   CUDA-graph note (2026-08-18): --disable-cuda-graph is NOT needed on H200.
+#   It was carried forward from job 35898 across three container upgrades without
+#   being retested, and cost ~10× decode throughput (~5.75 → ~78 tok/s/req once
+#   removed). Capture succeeds first attempt, no OOM at ~19 GB headroom. Do NOT
+#   re-add it; if capture ever OOMs, use --cuda-graph-max-bs-decode 32, not the flag.
+#   NOTE: the deepgemm DEFAULT runner asserts arch_major==10 on the fp4 expert GEMM
+#   (Blackwell-only) — it MUST be overridden with flashinfer_mxfp4, not left default.
+#   DSpark speculative decode (card's GB300 recipe) is a follow-up to evaluate AFTER
+#   Tier-0 passes on the plain fp4 checkpoint.
+#
+# BLOCKED PATHS (tested, do not work on H200):
+#   - FP8 + TP=16 (no DP/PP): block_n=128, 3072/16=192, 192%128≠0
+#   - FP4 + Marlin W4A16: de-quantizes to FP16, OOM at 139GB/GPU
+#   - FP4 + auto kernel: selects Triton, Hidden size mismatch
+#   - FP8 + TP=16 + DP=2: scheduler crash (exit code -3)
+#   - KV cache fp8_e5m2: AssertionError, not supported for DeepseekV4
+#   - KV cache fp4_e2m1: AssertionError, not supported for DeepseekV4
+#
+# SINGLE-NODE for the 0813 fp4-expert checkpoint (the FP8 two-node TP8/PP2 recipe
+# is NOT this model's shape). TEXT-ONLY: No vision encoder.
+
+[model]
+name           = "deepseek-v4-pro-0813"
+display_name   = "DeepSeek V4 Pro 0813 (1.6T MoE, 49B Active)"
+hf_repo        = "deepseek-ai/DeepSeek-V4-Pro-0813"
+parameters_b   = 1600
+dtype          = "fp4"          # quantization fp8 base + fp4 experts
+weights_dir    = "/MODEL_STORE/llm-models/deepseek-v4-pro-0813"
+# D3 (2026-08-16): server-side CoT default — inject chat_template_kwargs.thinking=true
+# for RAW API callers who send no thinking/enable_thinking kwarg, so they get a
+# separate reasoning_content field (enable_thinking is a silent NO-OP). an internal agent
+# clients already send the flag; this makes it work for curl/other raw callers.
+# Explicit client kwargs are never clobbered. benched raw callers can disable.
+thinking_default = true
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.18"
+container      = "/usr/local/containers/sglang.sif"
+# v0.5.18 (2026-08-22): DSpark unavailable for pro (prefill OOM, see plan
+# deepseek-pro-capacity-testing.md Q7/Q8/B1). no-DSpark: pool 1,695,232 @ 0.90.
+container_home = "/SHARED_STORAGE/applications/containers/sglang_v0518.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 8
+ncpus          = 96
+mem            = "1000gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 8
+pipeline_parallel_size = 1
+max_model_len          = 524288
+kv_cache_dtype         = "fp8_e4m3"
+trust_remote_code      = true
+gpu_memory_utilization = 0.90    # Q3/B4: 1,694,720 KV pool (~+66% vs 0.85's 1,019,392)
+chunked_prefill_size   = 8192
+enable_metrics         = true
+
+# Reasoning + tool-call parsers (cookbook: deepseek-v4 / deepseekv4).
+reasoning_parser       = "deepseek-v4"
+tool_call_parser       = "deepseekv4"
+
+# Performance optimizations via custom_args (official HF card SGLang config):
+#   --moe-a2a-backend deepep     DeepEP all-to-all for MoE expert parallelism
+#   --deepep-mode auto           Auto-select DeepEP dispatch mode
+# Moe runner: deepgemm default is wrong for fp4 experts (arch_major==10 assert).
+# 0813 = quantization fp8 + expert_dtype fp4. The VERIFIED FP4-on-H200 recipe
+# (MODEL_CATALOG.md job 49761 2026-08-18): flashinfer_mxfp4 keeps experts native
+# FP4 + TP=8 single node + CUDA graphs enabled. ~104 GB/GPU fits H200 141 GB.
+# No DeepEP (single-node; deepep is the 2-node FP8 recipe's a2a backend).
+custom_args = "--moe-runner-backend flashinfer_mxfp4"
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "deepseek-v4-pro-0813"

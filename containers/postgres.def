@@ -1,0 +1,24 @@
+# postgres.def — Postgres 16 for the gateway's durable-state layer (Phase 1).
+#
+# Built UNPRIVILEGED (no root, no subuid): `apptainer build postgres-16.sif postgres.def`.
+# The official image's entrypoint (chown + gosu to `postgres`) is NOT used —
+# we exec initdb/postgres directly as the invoking user, with the data dir and
+# /run/postgresql bind-mounted from the host. Identical binaries to the
+# docker `postgres:16` tag the replica runs, so replication is exact.
+#
+# Run (see gateway/systemd/llmgw-postgres.service):
+#   apptainer exec -B $PGDATA:/var/lib/postgresql/data -B $PGRUN:/run/postgresql \
+#       postgres-16.sif postgres -D /var/lib/postgresql/data -c config_file=...
+Bootstrap: docker
+From: postgres:16
+
+%labels
+    Purpose llm-gateway durable state (Phase 1)
+    Upstream docker.io/library/postgres:16
+
+%environment
+    export LANG=C.UTF-8
+    export PGDATA=/var/lib/postgresql/data
+
+%help
+    Unprivileged Postgres 16. Do not use the image entrypoint; exec the binaries.

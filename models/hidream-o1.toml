@@ -1,0 +1,41 @@
+# HiDream-O1-Image (8B, MIT) — image generation via ComfyUI.
+# https://huggingface.co/HiDream-ai/HiDream-O1-Image
+# ComfyUI repack: Comfy-Org/HiDream-O1-Image (single-file bf16 checkpoint, 16.4 GB).
+#
+# Pixel-space unified transformer (no external VAE/text encoders); T2I at up
+# to 2048x2048. Template values: steps 40, cfg 5, dpmpp_2m_sde_gpu, noise_scale 8.
+# Grassroots-verified 2026-09-21 on ComfyUI 0.37.0 (smoke: 1024x1024 in 10s).
+
+[model]
+name           = "hidream-o1"
+display_name   = "HiDream-O1-Image (8B unified, MIT)"
+model_type     = "image_gen"
+hf_repo        = "Comfy-Org/HiDream-O1-Image"
+parameters_b   = 8
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/hidream-o1-image"
+default_resolution = "1024x1024"
+
+[backend]
+name           = "comfyui"
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "hidream-o1"

@@ -1,0 +1,45 @@
+# Qwen3-ASR-0.6B — Qwen3-Omni-based ASR, 52 languages/dialects (Apache-2.0)
+# https://huggingface.co/Qwen/Qwen3-ASR-0.6B
+#
+# PROMOTED 2026-09-18 (v0.3.51/52). Mainline vLLM arch
+# (Qwen3ASRForConditionalGeneration), stock vllm backend + gateway
+# POST /v1/audio/transcriptions (v0.3.39+). The accuracy/efficiency sibling of
+# 1.7B (vendor: ~2000x realtime at conc 128). Bench on vllm-omni.sif
+# (vLLM 0.24.0): boot 100 s, 1.8 GB weights, VRAM 121.5/143.7 GB @ mem 0.85,
+# en+zh vendor samples correct, 90 s clip 126 ms, 61.4 req/s @ conc 8 —
+# the faster of the two.
+
+[model]
+name           = "qwen3-asr-0.6b"
+display_name   = "Qwen3-ASR 0.6B (52-language ASR)"
+model_type     = "audio_asr"
+hf_repo        = "Qwen/Qwen3-ASR-0.6B"
+parameters_b   = 0.6
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3-asr-0.6b"
+
+[backend]
+name           = "vllm"
+min_version    = "v0.24.0"
+container      = "/SHARED_STORAGE/applications/containers/vllm-omni.sif"
+container_home = "/SHARED_STORAGE/applications/containers/vllm-omni.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 8
+mem            = "60gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+# worker.pbs requires max_model_len (bench-observed vLLM derived default).
+max_model_len          = 65536
+gpu_memory_utilization = 0.85
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "qwen3-asr-0.6b"

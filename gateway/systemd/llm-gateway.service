@@ -1,0 +1,24 @@
+[Unit]
+Description=llm-gateway
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+# Use the project venv. After updating the source, `uv pip install -e .`
+# re-installs in place — no service restart required for code-only changes,
+# but a restart picks up entrypoint metadata / dependency bumps.
+ExecStart=<gateway-checkout>/gateway/.venv/bin/llm-gateway --config %h/.config/llm-gateway/config.toml
+Restart=always
+RestartSec=5s
+Environment=PYTHONUNBUFFERED=1
+Environment=LLM_GATEWAY_LOG_LEVEL=info
+
+# The SSH ControlMaster socket lives in /tmp; allow read/write there.
+# The token store is at ~/.config/llm-gateway/tokens.json.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/tmp <gateway-checkout> %h/.config/llm-gateway
+
+[Install]
+WantedBy=default.target

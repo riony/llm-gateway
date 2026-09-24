@@ -1,0 +1,57 @@
+# Gemma 3 12B IT (mini variant) — Google's mid-size multimodal Gemma 3.
+# Text+image input, 128K context. GATED — requires HF license acceptance.
+# https://huggingface.co/google/gemma-3-12b-it
+
+[model]
+name           = "gemma-3-12b"
+display_name   = "Gemma 3 12B IT (mini)"
+hf_repo        = "google/gemma-3-12b-it"
+parameters_b   = 12
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/gemma-3-12b-it"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 32768
+trust_remote_code      = true
+gpu_memory_utilization = 0.70
+max_running_requests   = 48
+enable_metrics         = true
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal <think> tags. Both verified on qwen3-4b before this rollout:
+# tool_call PASS (args parsed), reasoning PASS (split into reasoning_content).
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "gemma-3-12b"
+
+# Gemma-3 has NO native function calling: its chat template never injects tool
+# definitions, so the model does not see them at all (verified 2026-08-04 —
+# gemma-3-4b replied "Please provide me with the tool you'd like me to use!"
+# when given a tool, with tool_call_parser='auto' confirmed active on the
+# worker). No parser can fix this; the tools never reach the prompt. Declared
+# here so scripts/eval/smoke.py reports SKIP instead of a misleading FAIL.
+# This section is inert — worker.pbs only reads [model]/[backend]/[pbs]/
+# [backend_args]/[gateway].
+[capabilities]
+tools = false

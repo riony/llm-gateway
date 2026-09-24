@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# llmgw-drift — nightly check that the head's working copy matches the deployed
+# tag for the files the cluster runs (pbs/ models/ scripts/), v0.3.30.
+#   usage: llmgw-drift [user@host:/path]      (default: the production head)
+# Exit 0 = level. Exit 1 = MISSING or DIFFERENT tracked files (deploy did not
+# reach the head, or someone edited there without committing). EXTRA top-level
+# models/*.toml on the head are reported but do not fail: the gateway on GATEWAY_HOST
+# never loads them, so they are experiments, not catalogue.
+set -uo pipefail
+REPO="${LLMGW_REPO:-$HOME/CHECKOUT_ROOT/llm-gateway}"
+TARGET="${1:-CLUSTER_USER@HEAD_NODE_IP:/home/CLUSTER_USER/llm-gateway}"
+RHOST="${TARGET%%:*}"; RPATH="${TARGET#*:}"
+SSH="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlPath=none"
+list=$(mktemp); local_h=$(mktemp); remote_h=$(mktemp)
+trap 'rm -f "$list" "$local_h" "$remote_h"' EXIT
+git -C "$REPO" ls-tree -r --name-only HEAD -- pbs models scripts > "$list"
+( cd "$REPO" && git hash-object --stdin-paths < "$list" ) | paste -d' ' - "$list" > "$local_h"
+$SSH "$RHOST" "cd '$RPATH' && while IFS= read -r f; do if [ -f \"\$f\" ]; then printf '%s %s\n' \"\$(git hash-object \"\$f\")\" \"\$f\"; else printf 'MISSING %s\n' \"\$f\"; fi; done" < "$list" > "$remote_h" || { echo "DRIFT CHECK FAILED: cannot read $TARGET"; exit 2; }
+rc=0
+echo "=== $(date -Iseconds) deployed=$(git -C "$REPO" describe --tags --always) target=$TARGET"
+while read -r lh f; do
+    rh=$(awk -v f="$f" '$2==f{print $1; exit}' "$remote_h")
+    if [ "$rh" = "MISSING" ] || [ -z "$rh" ]; then echo "MISSING   $f"; rc=1
+    elif [ "$rh" != "$lh" ]; then echo "DIFFERENT $f"; rc=1; fi
+done < "$local_h"
+$SSH "$RHOST" "cd '$RPATH' && ls models/*.toml 2>/dev/null" | while read -r f; do
+    grep -qx "$f" "$list" || echo "EXTRA     $f (head only; not loaded by the gateway)"
+done
+[ "$rc" -eq 0 ] && echo "DRIFT OK" || echo "DRIFT DETECTED"
+exit $rc

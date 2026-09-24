@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# llmgw-version-skew — are both gateways running the deployed tag? (v0.3.42, 2026-09-16)
+#   usage: llmgw-version-skew [standby-health-url]
+# Compares /health.version AND /health.git_sha on the primary (localhost) and the
+# standby against the deploy checkout's tag and its commit. Exit 0 = level,
+# 1 = skew (version or sha differs), 2 = a gateway is unreachable (not a skew).
+# Why: the standby only takes new code on a handover, and v0.3.32–v0.3.40 never
+# reached it (found 2026-09-16 in review: it sat on 0.3.31 for three releases).
+# Cron this after llmgw-drift; the pull log records the result.
+set -u
+REPO=${LLMGW_REPO:-$HOME/CHECKOUT_ROOT/llm-gateway}
+PRIMARY=${LLMGW_PRIMARY_HEALTH:-https://127.0.0.1:8443/health}
+STANDBY=${1:-${LLMGW_STANDBY_HEALTH:-https://<standby-host>:8443/health}}
+tag=$(git -C "$REPO" describe --tags --abbrev=0 2>/dev/null || echo "?")
+want=${tag#v}
+want_sha=$(git -C "$REPO" rev-parse --short "${tag}^{commit}" 2>/dev/null || echo "?")
+ver() { curl -sk -m 8 "$1" 2>/dev/null | python3 -c 'import sys,json
+try:
+    d = json.load(sys.stdin); print(d.get("version","?"), d.get("role","?"), d.get("git_sha","?"))
+except Exception:
+    print("unreachable ? ?")'; }
+rc=0
+for name in primary standby; do
+  url=$PRIMARY; [ "$name" = standby ] && url=$STANDBY
+  read -r v role sha <<<"$(ver "$url")"
+  if [ "$v" = "unreachable" ]; then echo "UNREACHABLE $name ($url)"; [ "$rc" -eq 1 ] || rc=2
+  elif [ "$v" != "$want" ]; then echo "SKEW      $name version $v != deployed $want ($role $sha)"; rc=1
+  elif [ "$sha" != "?" ] && [ "$want_sha" != "?" ] && [ "${sha:0:7}" != "${want_sha:0:7}" ]; then
+    echo "SKEW      $name sha $sha != tag $tag ($want_sha); a handover from a dirty or untagged checkout ($role)"; rc=1
+  else echo "OK        $name $v ($role $sha)"; fi
+done
+case "$rc" in
+  0) echo "VERSION SKEW OK (tag $tag $want_sha)" ;;
+  1) echo "VERSION SKEW DETECTED (tag $tag $want_sha): hand over the lagging gateway from a checkout at the tag (scripts/ops/llm-gateway-ctl handover)" ;;
+  *) echo "VERSION SKEW UNKNOWN (tag $tag): a gateway did not answer; not a skew" ;;
+esac
+exit $rc

@@ -1,0 +1,54 @@
+# MERaLiON-3-3B-ASR — SEA/Singapore ASR speech-text LLM (I2R, A*STAR Singapore)
+# https://huggingface.co/MERaLiON/MERaLiON-3-3B-ASR
+#
+# 3B BF16, custom `meralion3_asr` arch (custom_code -> trust_remote_code). 2 safetensors
+# shards (~7 GB). Mono 16 kHz audio. Languages: EN (SG + global), Mandarin, Malay, Tamil,
+# Indonesian, Thai, Vietnamese, Cantonese, Hokkien + code-switching.
+# License: MERaLiON-3-Public-Licence (license:other).
+#
+# PROMOTED 2026-09-15 (v0.3.39) from models/_pending/. Served through the gateway's
+# POST /v1/audio/transcriptions (docs/PLAN_audio_asr_endpoint.md).
+#
+# Backend = the vendor sidecar (`meralion-3-asr==0.1.0`, pbs/_backends/meralion_asr.sh):
+# stock vllm-v0.16.0.sif + a PYTHONPATH overlay on shared storage. The sidecar wraps an internal
+# `vllm serve` and does server-side 30 s chunking. Runtime pattern verified in bench 64818
+# and probe 65019: boot ~80 s, 1x H200, 28.8 req/s at concurrency 8; a 90 s clip in 233 ms.
+# Quirks handled by the backend script: CUDA_VISIBLE_DEVICES index form, PYTHONNOUSERSITE=1,
+# --served-model-name, a pinned --internal-port exported as METRICS_URL (the sidecar has no
+# /metrics; without the override the worker would idle out while in use).
+
+[model]
+name           = "meralion-3-3b-asr"
+display_name   = "MERaLiON-3 3B ASR (SEA speech-text)"
+model_type     = "audio_asr"
+hf_repo        = "MERaLiON/MERaLiON-3-3B-ASR"
+parameters_b   = 3
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/meralion-3-3b-asr"
+
+[backend]
+name           = "meralion_asr"
+min_version    = "v0.16.0"
+container      = "/SHARED_STORAGE/applications/containers/vllm-v0.16.0.sif"
+container_home = "/SHARED_STORAGE/applications/containers/vllm-v0.16.0.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 8
+mem            = "60gb"
+walltime       = "336:00:00"   # was 04:00:00 in _pending: the worker would have died every 4 h
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 1300      # the sidecar's own default (30 s chunks); informational
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+python_overlay         = "/MODEL_STORE/llm-models/meralion_pkgs"
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "meralion-3-3b-asr"

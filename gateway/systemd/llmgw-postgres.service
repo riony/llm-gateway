@@ -1,0 +1,24 @@
+# llmgw-postgres.service — user unit for the Phase 1 Postgres primary (GATEWAY_HOST).
+# Install: cp to ~/.config/systemd/user/ ; systemctl --user daemon-reload ;
+#          systemctl --user enable --now llmgw-postgres   (linger is on for the user)
+# Runs Postgres 16 from a SIF, unprivileged, as this user. Paths are owner-only.
+[Unit]
+Description=llm-gateway Postgres 16 (Apptainer, unprivileged)
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+Environment=APPTAINER=%h/apptainer/bin/apptainer
+Environment=SIF=%h/CHECKOUT_ROOT/llm-gateway/containers/postgres-16.sif
+Environment=PGDATA=%h/pgdata
+Environment=PGRUN=%h/pgrun
+ExecStartPre=/bin/mkdir -p %h/pgrun
+ExecStart=/bin/sh -c 'exec "$APPTAINER" exec --cleanenv -B "$PGDATA":/var/lib/postgresql/data -B "$PGRUN":/run/postgresql "$SIF" postgres -D /var/lib/postgresql/data'
+ExecStop=/bin/sh -c '"$APPTAINER" exec -B "$PGDATA":/var/lib/postgresql/data "$SIF" pg_ctl -D /var/lib/postgresql/data stop -m fast'
+Restart=always
+RestartSec=3s
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target

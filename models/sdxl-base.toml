@@ -1,0 +1,45 @@
+# SDXL Base 1.0 — image generation via ComfyUI.
+# https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0
+#
+# SDXL is the most widely supported open image gen model. UNGATED (no HF
+# token required). 6.6B parameters, ~12GB VRAM FP16. ~3-5s per image on H200.
+# OpenRAIL++ license (commercial use allowed with restrictions).
+#
+# ComfyUI serves this via its REST API (POST /prompt). The gateway translates
+# OpenAI /v1/images/generations → ComfyUI workflow JSON.
+
+[model]
+name           = "sdxl-base"
+display_name   = "Stable Diffusion XL (image generation)"
+model_type     = "image_gen"
+hf_repo        = "stabilityai/stable-diffusion-xl-base-1.0"
+parameters_b   = 6.6
+dtype          = "fp16"
+weights_dir    = "/MODEL_STORE/llm-models/sdxl-base-1.0"
+default_resolution = "1024x1024"
+
+[backend]
+name           = "comfyui"
+# comfyui.sif is user-built (pytorch base + runtime bootstrap) and lives on
+# projects_vol — /usr/local/containers is root-only and has no comfyui image.
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 256
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "sdxl-base"

@@ -1,0 +1,17 @@
+Bootstrap: docker
+From: python:3.11-slim-bookworm
+
+%post
+    apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg libsndfile1 libsox-fmt-all \
+        && rm -rf /var/lib/apt/lists/*
+    pip install --no-cache-dir --upgrade pip setuptools wheel
+    pip install --no-cache-dir faster-whisper
+
+%environment
+    export PYTHONNOUSERSITE=1
+    export PIP_NO_CACHE_DIR=1
+    export HF_HUB_DISABLE_TELEMETRY=1
+
+%runscript
+    python3 "$@"

@@ -1,0 +1,41 @@
+# Logrotate config for the LLM gateway log.
+#
+# The primary gateway (GATEWAY_HOST, systemd 239) can't use
+# StandardOutput=append: (needs systemd >=240), so a shell-redirect
+# drop-in writes to ~/.local/log/llm-gateway.log. This file grows
+# unbounded without rotation.
+#
+# Two install paths depending on whether you have root:
+#
+#   A) System-wide (preferred, needs root):
+#     sudo cp gateway/systemd/llm-gateway.logrotate /etc/logrotate.d/llm-gateway
+#     sudo chmod 644 /etc/logrotate.d/llm-gateway
+#
+#   B) User-level (no root needed — use this on GATEWAY_HOST):
+#     # State file tracks what's been rotated; lives in user home.
+#     mkdir -p ~/.local/log
+#     cp gateway/systemd/llm-gateway.logrotate ~/.local/etc/llm-gateway.logrotate
+#     # Add to user crontab (runs daily at 6am):
+#     (crontab -l 2>/dev/null; \
+#      echo '0 6 * * * /usr/sbin/logrotate --state=$HOME/.local/log/llm-gateway.state $HOME/.local/etc/llm-gateway.logrotate') \
+#     | crontab -
+#
+# Test (dry run):
+#   logrotate -d ~/.local/etc/llm-gateway.logrotate
+#
+# The gateway (uvicorn) opens the log file via shell redirect in the
+# systemd ExecStart drop-in. After rotation, copytruncate avoids the
+# need to signal the process — it truncates the active file in place.
+# This is safe because the shell redirect uses O_APPEND.
+
+/home/CLUSTER_USER/.local/log/llm-gateway.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    size 100M
+    maxsize 500M
+}

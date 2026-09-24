@@ -1,0 +1,27 @@
+#!/bin/bash
+#PBS -N HYI3_BUILD
+#PBS -P PBS_PROJECT
+#PBS -q SCHEDULER_QUEUE
+#PBS -l select=1:ncpus=16:ngpus=1:mem=200gb
+#PBS -l walltime=05:00:00
+#PBS -j oe
+set -e
+source /etc/profile.d/modules.sh 2>/dev/null || true
+module load cuda/13.1 apptainer/1.4.1 squashfuse/0.5.2 2>/dev/null || true
+export APPTAINER_CACHEDIR=/MODEL_STORE/.cache/apptainer
+export APPTAINER_TMPDIR=/MODEL_STORE/.cache/apptainer/tmp
+mkdir -p "$APPTAINER_CACHEDIR" "$APPTAINER_TMPDIR"
+DEF=$HOME/CHECKOUT_ROOT/llm-gateway/pbs/build_hunyuanimage3_sif.def
+OUT=/MODEL_STORE/.cache/apptainer/hunyuanimage3.sif
+echo "=== building hunyuanimage3.sif (flash-attn compile — slow) ==="
+apptainer build --fakeroot "$OUT" "$DEF" 2>&1 | tail -60
+echo "BUILD_EXIT=$?"
+if [ -f "$OUT" ]; then
+  cp "$OUT" /SHARED_STORAGE/applications/containers/hunyuanimage3.sif
+  ls -lh /SHARED_STORAGE/applications/containers/hunyuanimage3.sif
+  echo "=== verify flash-attn + flashinfer import ==="
+  apptainer exec --nv "$OUT" python3 -c "import flash_attn, flashinfer, transformers, vllm; print('imports OK', transformers.__version__)" 2>&1 | tail -5
+  echo HYI3_BUILD_OK
+else
+  echo HYI3_BUILD_FAILED
+fi

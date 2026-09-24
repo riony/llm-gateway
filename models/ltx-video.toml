@@ -1,0 +1,43 @@
+# LTX-Video — text-to-video via ComfyUI.
+# https://huggingface.co/Lightricks/LTX-Video
+#
+# LTX-Video is a 2B param model that generates short video clips (typically 3-10s)
+# from text prompts. Fits easily on a single H200.
+# Uses ComfyUI's native LTX-Video nodes (no custom nodes needed in ComfyUI 0.27+).
+
+[model]
+name          = "ltx-video"
+huggingface   = "Lightricks/LTX-Video"
+served_name   = "ltx-video"
+model_type    = "video_gen"
+context_length = 4096
+parameters_b   = 2.0
+dtype          = "fp16"
+weights_dir    = "/MODEL_STORE/llm-models/ltx-video"
+default_resolution = "768x512"
+
+[backend]
+name           = "comfyui"
+# comfyui.sif is user-built (pytorch base + runtime bootstrap) and lives on
+# projects_vol — /usr/local/containers is root-only and has no comfyui image.
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "ltx-video"

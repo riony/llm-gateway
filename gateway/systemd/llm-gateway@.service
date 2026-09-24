@@ -1,0 +1,47 @@
+# llm-gateway — blue-green instance template (v0.3.22).
+#
+# Two instances, llm-gateway@a and llm-gateway@b, share one listening port via
+# SO_REUSEPORT (the gateway opens the socket itself, see main.serve). Exactly one
+# is enabled at a time; a deploy or cert rotation is a HAND-OVER, not a restart:
+#   scripts/ops/llm-gateway-ctl handover
+# starts the idle instance, waits until it has bound the port (which happens only
+# after its startup — DB, SSH master — succeeded), checks health, then stops the
+# old one. The old one drains: no new connections, in-flight requests finish for
+# up to graceful_shutdown_seconds (config, default 300), then it exits.
+#
+# KillMode=process is REQUIRED: the SSH ControlMaster (ssh -MNf) is a child in
+# this cgroup and is SHARED with the successor instance through the ControlPath
+# socket. control-group/mixed would SIGKILL it when the old instance stops and
+# cut every worker tunnel the new instance had just reused.
+#
+# Install (both hosts): copy to ~/.config/systemd/user/, then
+#   systemctl --user daemon-reload && llm-gateway-ctl handover
+# The first hand-over from the legacy llm-gateway.service is a plain restart
+# (the legacy listener has no SO_REUSEPORT); every one after that is seamless.
+[Unit]
+Description=llm-gateway (instance %i)
+After=network-online.target tailscaled.service
+Wants=network-online.target
+Conflicts=llm-gateway.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+Environment=PYTHONUNBUFFERED=1
+Environment=LLM_GATEWAY_LOG_LEVEL=info
+Environment=LLM_GATEWAY_INSTANCE=%i
+# stdout/stderr to a file: journald is not readable by the gateway account on
+# the GATEWAY_HOST host (systemd 239, no systemd-journal group membership).
+ExecStart=/bin/bash -lc 'exec %h/CHECKOUT_ROOT/llm-gateway/gateway/.venv/bin/llm-gateway --config %h/.config/llm-gateway/config.toml >> %h/.local/log/llm-gateway.log 2>&1'
+Restart=always
+RestartSec=5s
+# Must exceed graceful_shutdown_seconds (300) so a drain is never SIGKILLed.
+TimeoutStopSec=330
+KillMode=process
+LimitNOFILE=65536
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/tmp %h/CHECKOUT_ROOT/llm-gateway %h/.config/llm-gateway %h/.local/log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Pull gateway code from the bare origin on the the GPU cluster head (/SHARED_STORAGE) and
+# deploy the NEWEST v* TAG — not the branch tip. Runs via cron every 5 minutes.
+#
+# DEPLOY-ON-TAG (2026-09-06): untagged commits never reach production. To ship:
+#   git tag -a vX.Y.Z -m "..." && git push origin vX.Y.Z   (then github mirror)
+# Rollback = tag an older commit with a HIGHER version, or delete the bad tag
+# on origin and re-run. Everything below the AFTER line is unchanged from the
+# 2026-08-19 scoped design.
+#
+# DEPLOY SCOPE (2026-08-19): non-destructive, path-scoped. Replaces the old
+# "git reset --hard origin/master" which reverted the ENTIRE working tree and
+# caused two incidents (34 model TOMLs + groups/ reverted on 08-19, and a
+# near-miss where untracking groups/ in the wrong order would have DELETED
+# tenant config). Ownership split:
+#   git          -> gateway/ scripts/ pbs/ models/   (code + static config)
+#   rsync (sync-pull) -> groups/*.toml tokens.json   (runtime-mutable tenant state)
+# This script MUST NOT touch groups/ or any unowned path, in either the
+# forward or rollback direction. A wide reset here is forbidden.
+#
+# Host-local files (secrets/, state/, .venv/, config.toml, groups/) are owned
+# elsewhere and survive this pull by construction (out of scope).
+set -euo pipefail
+REPO="$HOME/CHECKOUT_ROOT/llm-gateway"
+LOG="$HOME/.local/log/llm-gateway-pull.log"
+mkdir -p "$(dirname "$LOG")"
+
+cd "$REPO"
+
+# Skip if promoted (primary down, we are active-promoted) — avoid pulling
+# stale code while the primary is being recovered.
+ROLE_FILE="$HOME/.config/llm-gateway/role"
+if [ -f "$ROLE_FILE" ] && [ "$(cat "$ROLE_FILE")" = "active-promoted" ]; then
+    echo "$(date -Iseconds) promoted — skipping pull" >> "$LOG"
+    exit 0
+fi
+
+BEFORE=$(git rev-parse HEAD 2>/dev/null || echo "none")
+# Fetch tags (and master, for reference only). --force so a moved tag updates.
+git fetch --tags --force origin master 2>> "$LOG"
+TAG=$(git tag -l 'v*' --sort=-v:refname | head -n1)
+if [ -z "$TAG" ]; then
+    echo "$(date -Iseconds) no v* tag on origin — nothing to deploy" >> "$LOG"
+    exit 0
+fi
+AFTER=$(git rev-parse "${TAG}^{commit}" 2>/dev/null || echo "none")
+
+if [ "$BEFORE" = "$AFTER" ]; then
+    # No changes — silent (cron noise reduction)
+    exit 0
+fi
+
+# v0.3.29: a failed hand-over leaves the bad tag on origin, so every 5-minute
+# tick would retry it (hand-over fails, rollback, repeat — harmless to users
+# since the old instance keeps serving, but the log noise buries the signal).
+# The rollback writes a hold marker naming the failed commit; ticks skip while
+# origin's newest tag still resolves to that commit and release the moment a
+# different tag appears. See deploy_hold_active in scripts/ops/llm-gateway-deploy-hold.sh.
+HOLD_FILE="$HOME/.config/llm-gateway/deploy-hold"
+. "$REPO/scripts/ops/llm-gateway-deploy-hold.sh" 2>/dev/null || true
+if type deploy_hold_active >/dev/null 2>&1 && deploy_hold_active "$HOLD_FILE" "$AFTER"; then
+    echo "$(date -Iseconds) deploy HELD: $TAG ($AFTER) failed earlier — fix or retag on origin to release" >> "$LOG"
+    exit 0
+fi
+
+echo "$(date -Iseconds) deploying $TAG: $BEFORE -> $AFTER" >> "$LOG"
+
+# 1. Deletions: remove files git says were removed, scoped to owned paths only.
+#    -z / -0 for path-safety. This is what cleans up stale model TOMLs that the
+#    old reset never removed from disk.
+#    OWNED PATHS = code + static config + git plumbing. NOTE .gitignore and the
+#    other root files are IN scope — the groups/ untrack depends on .gitignore
+#    propagating, and a scope that missed it silently failed to untrack groups/.
+#    Excludes: state/, secrets/, groups/, tokens.json (rsync-owned), and the TLS
+#    cert dir (gateway_host/ — host-local, not versioned-deployed).
+# v0.3.32: docs/ and .github/ are owned too. They are static and inert on GATEWAY_HOST,
+# but leaving them out meant they were never materialised after the scoped deploy
+# replaced the hard reset (2026-08-19) — git status on GATEWAY_HOST then showed 22 staged
+# deletions that `git add -A` would have committed. Owned = the working tree
+# equals the tag for every tracked path except the host-local ones below.
+OWNED="gateway/ scripts/ pbs/ models/ docs/ .github/ .gitignore README.md admin/ containers/"
+git diff -z --no-renames --name-only --diff-filter=D "$BEFORE" "$AFTER" -- $OWNED \
+  | xargs -0 -r rm -f --
+
+# 2. Modifications/additions: overwrite owned paths from the remote.
+git checkout --force "$AFTER" -- $OWNED
+
+# 2b. Dependencies (2026-09-06): the lockfile is the pinned truth. If it changed,
+#     install it BEFORE the restart so a new import (e.g. psycopg for Phase 1)
+#     cannot fail the health check and roll back. pip is idempotent and fast
+#     when nothing changed; failures are logged and the deploy continues to the
+#     health check, which will catch a genuinely broken environment.
+if git diff --name-only "$BEFORE" "$AFTER" -- gateway/requirements.lock | grep -q .; then
+  echo "$(date -Iseconds) requirements.lock changed — installing pinned deps" >> "$LOG"
+  ( cd gateway && .venv/bin/python -m pip install -q -r requirements.lock >> "$LOG" 2>&1 )     || echo "$(date -Iseconds) WARNING: pip install failed (continuing to health check)" >> "$LOG"
+fi
+
+# 3. Move HEAD only; touch nothing else.
+#    NOTE: `reset --soft` leaves the index stale for unowned paths — `git status`
+#    on the primary may show `groups/` as staged-deleted. That is COSMETIC: the
+#    files are ignored and remain on disk. Do NOT run `git reset --hard` or
+#    `git clean` to "clean it up" — that is the one command this whole deploy
+#    design exists to eliminate, and running it WILL delete tenant state.
+git reset --soft "$AFTER"
+
+# 3b. Head sync (v0.3.30): the cluster boots workers from the head's working
+#     copy of pbs/ models/ scripts/. Make it follow this same tag, tracked files
+#     only (owner scratch under pbs/ and experiments under models/ untouched).
+#     A failure is logged loudly and does not block the gateway hand-over; the
+#     nightly drift check (scripts/ops/llmgw-drift) reports what is still off.
+HEAD_TARGET="${LLMGW_HEAD_TARGET:-CLUSTER_USER@HEAD_NODE_IP:/home/CLUSTER_USER/llm-gateway}"
+if [ -f "$REPO/scripts/ops/llm-gateway-head-sync.sh" ]; then
+  . "$REPO/scripts/ops/llm-gateway-head-sync.sh"
+  if head_sync "$REPO" "$BEFORE" "$AFTER" "$HEAD_TARGET" >> "$LOG" 2>&1; then
+    echo "$(date -Iseconds) head sync OK -> $HEAD_TARGET" >> "$LOG"
+  else
+    echo "$(date -Iseconds) WARNING: head sync FAILED (cluster copy may lag this tag; see llmgw-drift)" >> "$LOG"
+  fi
+fi
+
+# 4. Restart ONLY when the changed set touches code the gateway loads at boot
+#    (the gateway/ package and models/ TOMLs). scripts/, pbs/, admin/,
+#    containers/, and the root dotfiles are checkout-only: they deploy without a
+#    process restart, and restarting on their churn was bouncing production on
+#    every benchboard commit. models/ MUST stay a restart trigger —
+#    cfg.load_models() is boot-only, so a model TOML change is inert until the
+#    process restarts (the same property that froze the standby catalog).
+# models/ is NO LONGER a restart trigger (v0.3.3, 2026-09-06): the gateway
+# hot-reloads models/*.toml + groups/*.toml via config_reload_loop within
+# ~5 s of the checkout landing. Only gateway/ (code) needs a process restart.
+# Restart only when RUNTIME code changed: the package or its packaging. Tests,
+# lockfile churn and CI files live under gateway/ too but never need a bounce.
+if [ -z "$(git diff --name-only "$BEFORE" "$AFTER" -- gateway/llm_gateway/ gateway/pyproject.toml)" ]; then
+  echo "$(date -Iseconds) no runtime code change — checkout only, no restart (models/ hot-reloads; tests/CI are inert)" >> "$LOG"
+  exit 0
+fi
+
+# 5. Blue-green hand-over (v0.3.22) with SCOPED rollback. `llm-gateway-ctl
+#    handover` starts the idle instance (llm-gateway@a/@b share the port via
+#    SO_REUSEPORT), waits until it has BOUND the port (which only happens after
+#    its startup succeeded), probes /v1/models, then drains the old instance.
+#    Exit 1 = the new instance never came up and was stopped; the old one is
+#    still serving the previous code, so the rollback below only restores files.
+#    The very first run migrates the legacy llm-gateway.service to @a (one
+#    plain restart — the legacy listener has no SO_REUSEPORT).
+CTL="$REPO/scripts/ops/llm-gateway-ctl"
+echo "$(date -Iseconds) hand-over to new code" >> "$LOG"
+ok=0
+if [ -x "$CTL" ]; then
+  "$CTL" handover >> "$LOG" 2>&1 && ok=1
+else
+  # Pre-v0.3.22 checkout without the control script: legacy restart + probe.
+  systemctl --user restart llm-gateway >> "$LOG" 2>&1
+  for i in $(seq 1 12); do
+    code=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/v1/models --max-time 5 2>/dev/null || echo "000")
+    case "$code" in 200|401) ok=1; break ;; esac
+    sleep 5
+  done
+fi
+code="${code:-handover}"
+if [ "$ok" -ne 1 ]; then
+  echo "$(date -Iseconds) deploy FAILED after 60s — rolling back (scoped) to $BEFORE" >> "$LOG"
+  # Rollback = the forward path in reverse, same scope, no reset --hard.
+  #   1. Delete files the bad commit ADDED (--diff-filter=A) so revert leaves
+  #      a clean BEFORE tree, not a partial state with orphaned new files.
+  git diff -z --no-renames --name-only --diff-filter=A "$BEFORE" "$AFTER" -- $OWNED \
+    | xargs -0 -r rm -f --
+  #   2. Restore file contents (modified files) back to BEFORE.
+  git checkout --force "$BEFORE" -- $OWNED
+  #   3. Restore deletions the bad commit made (re-add files removed upstream).
+  git diff -z --no-renames --name-only --diff-filter=D "$BEFORE" "$AFTER" -- $OWNED \
+    | while IFS= read -r -d '' f; do
+        git checkout --force "$BEFORE" -- "$f"
+      done
+  git reset --soft "$BEFORE"
+  # v0.3.29: hold this commit until origin's newest tag changes.
+  if type deploy_hold_write >/dev/null 2>&1; then deploy_hold_write "$HOLD_FILE" "$AFTER" "$TAG"; fi
+  # The old instance is still serving the old code; nothing to restart. Only
+  # if nothing at all is up (legacy migration failed both ways) recover.
+  if [ -x "$CTL" ]; then "$CTL" recover >> "$LOG" 2>&1 || true; else systemctl --user restart llm-gateway >> "$LOG" 2>&1; fi
+else
+  echo "$(date -Iseconds) deploy OK ($code)" >> "$LOG"
+fi

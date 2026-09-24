@@ -1,0 +1,90 @@
+# DeepSeek-V4.1-Flash — first V4.1 checkpoint (2026-09-10).
+# 485B total params: FP8 dense (32-wide ue8m0 block scale) + FP4 routed experts,
+# 278 GB engram n-gram tables, 3-stage DSpark draft (bundled), vision encoder.
+# Sparse retrieval: 4 KV source layers, 8 index layers, top-512 candidates,
+# 128-pos sliding window + compressed latents. 1M context (yarn x16).
+#
+# SGLang: dev preview build only (lmsysorg/sglang:dev-dsv41) — V4.1 support
+# has NOT shipped in any release; v0.5.18 cannot load it.
+# Cookbook: docs.sglang.io/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1
+#   H200 cell (verification: in-progress): TP8 + EP8, attention dsv4,
+#   moe flashinfer_mxfp4, decoder SWA bounded replay, parsers auto.
+#   NOTE: H200 cell does NOT enable DSpark (unlike GB300/B300 cells) —
+#   deliberately omitted below. Engram host table (frees ~35 GB/GPU) is
+#   opt-in; left off for first boot, revisit after measurements.
+#
+# Sizing: 510 GB / 8 GPUs = 64 GB/GPU weights (141 GB H200) — ample headroom.
+[model]
+name           = "deepseek-v4.1-flash"
+display_name   = "DeepSeek V4.1 Flash (485B MoE, FP8+FP4, VLM, 1M ctx)"
+hf_repo        = "deepseek-ai/DeepSeek-V4.1-Flash"
+parameters_b   = 485
+dtype          = "fp4"
+weights_dir    = "/MODEL_STORE/llm-models/deepseek-v4.1-flash"
+# V4.1 request contract: reasoning_effort tier or integer budget. Tiers with
+# no V4.1 counterpart (none/minimal/medium) warn + fall back to server default
+# (high). DeepSeek measured with effort MAX (temp 1.0 / top_p 0.95) — same
+# convention as 0731: inject max so every client gets the measured config.
+reasoning_effort_default = "max"
+
+[backend]
+name           = "sglang"
+min_version    = "dev-dsv41"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/MODEL_STORE/llm-apps/containers/sglang-dev-dsv41.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE_DEDICATED"
+nodes          = 1
+gpus_per_node  = 4
+ncpus          = 48
+mem            = "1000gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 4
+pipeline_parallel_size = 1
+max_model_len          = 524288    # 512K. Evidence: largest production prompt observed = 468,006;
+                                   # the only >512K requests were operator needle tests
+                                   # (943K/506K). 0731 ran 512K-capped in prod for its
+                                   # whole life, max 487,973. 512K also leaves a LARGER KV pool at
+                                   # the same mem fraction than a 1M cap does. Recipe to re-enable 1M:
+                                   # 1048576 + ratio 0.1 + mem 0.78 (validated cell 62304).
+                                   # NOTE: DSpark + 1M is impossible at TP4 (63678/63681 OOM).
+trust_remote_code      = true
+gpu_memory_utilization = 0.78      # Prefill workspace scales with context: 0.90 OOMs at 211K
+                                   # (61783, 1.88GiB alloc), 0.85 passes 253K but OOMs at 499K
+                                   # (61803, 1.02GiB alloc + 2.72GiB fragmented reserve).
+                                   # 0.78 = the fraction validated for 1M (cell 62304) and run
+                                   # 33 h in prod by 63381; unchanged at the 512K cap (one
+                                   # variable per change). DSpark cells used 0.75.
+enable_metrics         = true
+
+# Parsers: 'auto' resolves to deepseek-v41 (reasoning) / deepseekv41 (tool).
+# V4.1 uses spaced DSML tool tags — the V4 detector does NOT parse them.
+reasoning_parser       = "auto"
+tool_call_parser       = "auto"
+
+# H200 cookbook cell flags. --enable-decoder-swa-bounded-replay REMOVED 09-10:
+# it hard-crashes the worker on prompt-token logprobs (echo=True, the
+# prerequisite for every Tier-1 loglikelihood benchmark): ValueError
+# 'cannot return logprobs of prompt tokens'. Quality benchmarks > decode replay. Backends pinned because Hopper has no MXFP8 dense
+# path (cookbook pins them for H200 explicitly; do NOT rely on auto there).
+# worker.pbs attention_backend allowlist lacks 'dsv4' → custom_args.
+# DSpark speculative decoding (2026-09-13): block 3 = 4 draft tokens, outside the DSV4
+# KV-corruption envelope (#32038, draft tokens > 4). At reasoning_effort max: accept 2.89,
+# decode +20% / +107% / +87% vs no-spec at 1 / 2 / 4 sessions; battery, long-output
+# integrity, reverse-copy and tool-call gates pass. Canary 64281 served from 15:55.
+# docs/benchmarks/2026-09-13_dsv41-flash-d3-dspark-gate.md. mem 0.78 unchanged. No
+# align-verify flag: inert under static verify; compact verify crashes with engram-host.
+custom_args = "--ep-size 4 --attention-backend dsv4 --moe-runner-backend flashinfer_mxfp4 --chunked-prefill-size 4096 --swa-full-tokens-ratio 0.1 --speculative-algorithm DSPARK --speculative-dspark-block-size 3 --cuda-graph-max-bs-decode 64"
+
+# Host-resident engram tables (278 GB I8 -> host RAM): required for TP4 fit
+# (510 GB total - 278 GB engram = 232 GB GPU weights = 58 GB/GPU at TP4; with
+# engram on-GPU it's 127 GB/GPU and cannot boot). Requires large host mem.
+sglang_env = ["SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1"]
+
+[gateway]
+idle_timeout_minutes   = 120
+served_model_name      = "deepseek-v4.1-flash"

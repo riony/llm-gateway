@@ -1,0 +1,27 @@
+{
+  "model": "glm-5.2",
+  "base_url": "https://<gateway-host>:8443",
+  "short": {
+    "n": 5,
+    "ttft_median_s": 0.06631496699992567,
+    "ttft_p95_s": 0.0708612379967235,
+    "total_median_s": 0.1911706340033561,
+    "decode_rate_median_tps": 88.10172789111586,
+    "completion_tokens_total": 42
+  },
+  "long": {
+    "n": 5,
+    "ttft_median_s": 0.06895644101314247,
+    "ttft_p95_s": 0.1899302169913426,
+    "total_median_s": 3.595264096977189,
+    "decode_rate_median_tps": 76.00017529574636,
+    "completion_tokens_total": 1284
+  },
+  "concurrent": {
+    "concurrency": 4,
+    "wall_total_s": 4.031670427997597,
+    "completion_tokens_total": 965,
+    "aggregate_rate_tps": 239.354882110065,
+    "ttft_median_s": 0.17163235100451857
+  }
+}

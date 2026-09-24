@@ -1,0 +1,27 @@
+{
+  "model": "qwen3.5-9b",
+  "base_url": "https://<gateway-host>:8443",
+  "short": {
+    "n": 5,
+    "ttft_median_s": 0.18892394297290593,
+    "ttft_p95_s": 0.31760761700570583,
+    "total_median_s": 0.19350353701156564,
+    "decode_rate_median_tps": 222.4565700153922,
+    "completion_tokens_total": 163
+  },
+  "long": {
+    "n": 5,
+    "ttft_median_s": 0.18943857701378874,
+    "ttft_p95_s": 0.19217129499884322,
+    "total_median_s": 1.6423419709899463,
+    "decode_rate_median_tps": 191.89559717040265,
+    "completion_tokens_total": 1433
+  },
+  "concurrent": {
+    "concurrency": 4,
+    "wall_total_s": 2.161422910023248,
+    "completion_tokens_total": 1109,
+    "aggregate_rate_tps": 513.0879268731688,
+    "ttft_median_s": 0.5462157869915245
+  }
+}

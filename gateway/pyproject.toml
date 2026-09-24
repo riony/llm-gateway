@@ -1,0 +1,34 @@
+[project]
+name = "llm-gateway"
+dynamic = ["version"]
+description = "On-demand frontier-LLM gateway for the the HPC centre the GPU cluster H200 cluster"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "tomli-w>=1.0",          # TOML writer for group override round-trips
+    "psycopg[binary]>=3.2",  # Phase 1: Postgres driver (sync for CLI, async for the gateway)
+    # tomli only needed on <3.11; we require 3.11+ so tomllib is stdlib
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+llm-gateway   = "llm_gateway.main:run"
+gateway-admin = "llm_gateway.admin:main"
+
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["llm_gateway*"]
+
+[tool.setuptools.dynamic]
+version = {attr = "llm_gateway.__version__"}

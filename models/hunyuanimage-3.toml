@@ -1,0 +1,46 @@
+# HunyuanImage-3.0 (80B MoE / 13B active, AR+Diffusion Transfusion)
+# https://huggingface.co/tencent/HunyuanImage-3.0
+#
+# Tencent's frontier image model. NOT a diffusion model — it's a causal LM
+# that emits image tokens. Served via their custom vLLM fork
+# (kippergong/vllm feature/hunyuan_image_3.0) driven by run_vllm_server.sh,
+# which HARDCODES -tp 8 → needs a whole 8× H200 node. 168GB BF16 weights.
+# NOTE: Weights would fit on 2 GPUs (79GB/GPU), but the custom vLLM fork
+# hardcodes TP=8 in run_vllm_server.sh. Cannot reduce GPUs without patching
+# the container script. Left at 8 GPUs until upstream adds TP flexibility.
+# License: Tencent Hunyuan Community (<100M MAU, no EU/UK/KR).
+
+[model]
+name           = "hunyuanimage-3"
+display_name   = "HunyuanImage-3.0 (80B MoE, image)"
+model_type     = "image_gen_native"
+hf_repo        = "tencent/HunyuanImage-3.0"
+parameters_b   = 80
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/hunyuanimage-3"
+default_resolution = "1024x1024"
+
+[backend]
+name           = "hunyuanimage"
+container      = "/SHARED_STORAGE/applications/containers/hunyuanimage3.sif"
+container_home = "/SHARED_STORAGE/applications/containers/hunyuanimage3.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 8
+ncpus          = 96
+mem            = "700gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 8
+pipeline_parallel_size = 1
+max_model_len          = 10000
+gpu_memory_utilization = 0.60
+trust_remote_code      = true
+
+[gateway]
+idle_timeout_minutes   = 15
+served_model_name      = "hunyuanimage-3"

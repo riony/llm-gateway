@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# llmgw-pg-backup — nightly base backup of the GATEWAY_HOST Postgres primary to
+# /SHARED_STORAGE on the the GPU cluster head (owner-only). A REPLICA IS NOT A BACKUP: it
+# replicates deletes. This is the copy that survives a bad DELETE or a lost GATEWAY_HOST.
+# Keeps the newest $KEEP archives on the head. Cron: 03:30 daily (user crontab).
+set -euo pipefail
+export PATH=$HOME/apptainer/bin:$PATH
+SIF=$HOME/CHECKOUT_ROOT/llm-gateway/containers/postgres-16.sif
+LOG=$HOME/.local/log/llmgw-pg-backup.log; mkdir -p "$(dirname "$LOG")" "$HOME/backups/pg"
+TS=$(date +%Y%m%d-%H%M%S); OUT=$HOME/backups/pg/pg-$TS; KEEP=${KEEP:-14}
+HEAD=CLUSTER_USER@HEAD_NODE_IP; DEST=/SHARED_STORAGE/backups/pg
+DEST2=${DEST2:-/home/CLUSTER_USER/backups/pg}   # fallback: head NFS home (278 GB free 2026-09-11); used only if DEST fails
+{
+  echo "$(date -Iseconds) start $TS"
+  # tar-format base backup + WAL needed for consistency, gzip'd, as the replicator role
+  apptainer exec --cleanenv --env PGPASSWORD="$(cat "$HOME/.config/llm-gateway/pg-replicator.pw")" \
+    -B "$HOME/backups/pg":/bk "$SIF" \
+    pg_basebackup -h 127.0.0.1 -p 5432 -U replicator -D "/bk/pg-$TS" -F tar -z -X stream --checkpoint=fast
+  # NOTE: pg_hba must allow replicator from 127.0.0.1 (added 2026-09-06).
+  chmod -R go-rwx "$OUT"; ( cd "$OUT" && sha256sum *.tar.gz > SHA256SUMS )   # relative names: verifiable anywhere
+  # COPY + VERIFY (2026-09-11): the old `ssh && scp && echo` list let a failed scp
+  # fall through silently — `set -e` is suspended inside && lists — and 09-11's
+  # backup was a 512 KB fragment logged as "done" (the /SHARED_STORAGE tree had hit
+  # its quota). Now: copy, then `sha256sum -c` ON THE HEAD, else try DEST2, else
+  # FAIL loudly (exit 2, local copy kept, no retention run).
+  copy_verify() {   # $1 = remote dir
+    ssh -o BatchMode=yes "$HEAD" "mkdir -p '$1' && chmod 700 '$1' && rm -rf '$1/pg-$TS'" || return 1
+    scp -q -r "$OUT" "$HEAD:$1/" || return 1
+    ssh -o BatchMode=yes "$HEAD" "cd '$1/pg-$TS' && sha256sum -c --quiet SHA256SUMS" || return 1
+  }
+  USED=""
+  if copy_verify "$DEST"; then USED="$DEST"
+  elif [ -n "${DEST2:-}" ] && copy_verify "$DEST2"; then USED="$DEST2"; echo "$(date -Iseconds) WARN primary $DEST failed; used fallback $DEST2"
+  fi
+  if [ -z "$USED" ]; then
+    echo "$(date -Iseconds) FAIL: backup pg-$TS NOT copied/verified to $DEST${DEST2:+ or $DEST2}; local copy kept at $OUT"
+    exit 2
+  fi
+  echo "$(date -Iseconds) copied+verified: $USED/pg-$TS ($(du -sh "$OUT" | cut -f1))"
+  # retention: local and remote, newest $KEEP (only after a verified copy)
+  ls -1d "$HOME"/backups/pg/pg-* | sort | head -n -"$KEEP" | xargs -r rm -rf
+  ssh -o BatchMode=yes "$HEAD" "ls -1d $USED/pg-* 2>/dev/null | sort | head -n -$KEEP | xargs -r rm -rf"
+  echo "$(date -Iseconds) done"
+} >> "$LOG" 2>&1

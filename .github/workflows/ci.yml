@@ -1,0 +1,106 @@
+# CI: runs the gateway test suite on every push/PR.
+# cluster: tests mock SSH and use a fake usage DB.
+name: ci
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install (pinned)
+        working-directory: gateway
+        run: |
+          python -m pip install -q -r requirements.lock
+          python -m pip install -q -e . --no-deps
+      - name: Unit + contract tests
+        working-directory: gateway
+        run: python -m pytest -q tests
+
+  test-postgres:
+    # Phase 1: the DB layer + end-to-end mirror tests against a real Postgres 16.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: llmgw
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: llmgw
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U llmgw" --health-interval 5s
+          --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install (pinned)
+        working-directory: gateway
+        run: |
+          python -m pip install -q -r requirements.lock
+          python -m pip install -q -e . --no-deps
+      - name: DB tests
+        working-directory: gateway
+        env:
+          LLMGW_TEST_DSN: postgresql://llmgw:ci@127.0.0.1:5432/llmgw
+        run: python -m pytest -q tests/test_db.py
+
+  lint-and-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Shell syntax (every tracked .sh / .pbs)
+        run: |
+          set -e
+          git ls-files '*.sh' '*.pbs' | while read -r f; do bash -n "$f" || { echo "SYNTAX: $f"; exit 1; }; done
+          echo "shell syntax OK"
+      - name: TOML validity — models/ and groups.example
+        run: |
+          python - <<'PY'
+          import tomllib, pathlib, sys
+          bad = 0
+          for p in sorted(pathlib.Path("models").glob("*.toml")):
+              try:
+                  d = tomllib.loads(p.read_text())
+                  # the two fields every model TOML must carry for the gateway to load it
+                  assert d["model"]["name"], "missing [model].name"
+                  assert d["backend"]["name"], "missing [backend].name"
+              except Exception as e:
+                  bad += 1; print(f"INVALID {p}: {e}")
+          print(f"models/: {len(list(pathlib.Path('models').glob('*.toml')))} TOMLs checked, {bad} invalid")
+          sys.exit(1 if bad else 0)
+          PY
+      - name: Sensitive files must never be tracked
+        run: |
+          set -e
+          hits=$(git ls-files | grep -iE '\.(pfx|p12|p7b|jks|keystore|key|pem|ppk)$|(^|/)id_(rsa|ed25519|ecdsa)$|(^|/)tokens\.json$' || true)
+          if [ -n "$hits" ]; then echo "REFUSED — sensitive files tracked:"; echo "$hits"; exit 1; fi
+          echo "no sensitive files tracked"
+      - name: Version is single-sourced
+        run: |
+          grep -q 'dynamic = \["version"\]' gateway/pyproject.toml
+          ! grep -qE '^version = ' gateway/pyproject.toml
+          echo "version derives from llm_gateway.__version__"
+      - name: Tag must match __version__ (deploy-on-tag integrity)
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag="${GITHUB_REF#refs/tags/}"
+          ver="v$(python -c 'import re;print(re.search(r"__version__\s*=\s*\"([^\"]+)\"", open("gateway/llm_gateway/__init__.py").read()).group(1))')"
+          if [ "$tag" != "$ver" ]; then echo "REFUSED: tag $tag != __version__ $ver"; exit 1; fi
+          echo "tag $tag matches __version__"

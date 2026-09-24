@@ -1,0 +1,67 @@
+# Nemotron-3 Ultra 550B BF16 — NVIDIA MoE (NemotronHForCausalLM). Text-only.
+# 2-node / TP16 deployment for the BF16 checkpoint (the LoRA/training substrate).
+#
+# SIZING (BF16 550B ≈ 1.05-1.1TB): 225 shards at BF16 = 2× the FP8's 525G.
+#   Per the official SGLang cookbook, BF16 on H200 = 16×H200 (2 nodes, TP16),
+#   NOT single-node TP8 (that's the FP8-only shape). ~66 GB/GPU weights at TP16.
+#
+# Required flags (SGLang cookbook): --mamba-radix-cache-strategy extra_buffer
+# (REQUIRED for correct Mamba scheduling), --attention-backend flash_attention_3
+# on H200, --tool-call-parser qwen3_coder, --reasoning-parser nemotron_3.
+# Multi-node: --dist-init-addr :5000 --nnodes 2 (node-rank handled by PBS).
+#
+# NOTE (2026-08-21): the day-0 dev SIF (sglang 0.0.0.dev1+gd59c1ddf7) uses NEWER
+# flag names than the released cookbook — flash_attention_3 is renamed `fa3`,
+# and it is the ONLY cookbook flag that drifted. `--mamba-radix-cache-strategy`
+# and `--cuda-graph-max-bs-decode` are still valid (verified against the SIF's
+# own --help). Do not copy the cookbook's flash_attention_3 spelling here.
+
+[model]
+name           = "nemotron-3-ultra-550b-bf16"
+display_name   = "Nemotron 3 Ultra 550B (BF16)"
+hf_repo        = "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16"
+parameters_b   = 550
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/nemotron-3-ultra-550b-bf16"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_dev-nemotron3-5-lightning.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 2
+gpus_per_node  = 8
+ncpus          = 96
+mem            = "2000gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 16
+pipeline_parallel_size = 1
+max_model_len          = 65536
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+kv_cache_dtype         = "fp8_e4m3"
+enable_metrics         = true
+
+reasoning_parser       = "nemotron_3"
+tool_call_parser       = "qwen3_coder"
+
+# 2-node BF16 (TP16). Required cookbook flags + multi-node dist-init.
+# DP-ATTENTION FIX (2026-08-22): Ultra config.json has n_groups=8 (Mamba SSM
+# groups). MambaMixer2 asserts (n_groups % tp_size)==0 or n_groups==1. At TP16
+# (BF16 2-node), 8 % 16 != 0 -> assertion kills the boot after all 16 ranks
+# init. The container is NOT the problem: both the day-0 dev SIF and v0.5.17
+# already carry the DP-attention path (MambaMixer2 keys off attn_tp_size when
+# is_dp_attention_enabled()). Fix = run attention/Mamba data-parallel:
+# --dp-size 2 (must divide tp=16) + --enable-dp-attention -> attn_tp_size=8,
+# 8%8==0 passes, while MoE/FFN still span the full TP16. No SIF rebuild needed.
+custom_args = "--mamba-radix-cache-strategy extra_buffer --attention-backend fa3 --cuda-graph-max-bs-decode 64 --dp-size 2 --enable-dp-attention"
+
+[gateway]
+idle_timeout_minutes   = 20
+served_model_name      = "nemotron-3-ultra-550b-bf16"

@@ -1,0 +1,325 @@
+#!/bin/bash
+###############################################################################
+# worker_multi.pbs — co-hosted multi-model inference worker (one PBS job,
+# N backend processes sharing the job's GPU allocation).
+#
+# The single-model path (worker.pbs) stays untouched and proven; this script
+# exists for group placements like {models=["gemma-4-31b","qwen3.5-9b"],
+# gpus=1} where two smaller models partition one GPU's HBM via their model
+# TOMLs' gpu_memory_utilization fractions (e.g. 0.60 + 0.22).
+#
+# Inputs (qsub -v):
+#   MODEL_TOMLS  colon-separated model TOML paths (cluster-side)
+#   REGISTRY_DIR, LLM_GATEWAY_BACKEND_DIR, LLM_GATEWAY_HOME,
+#   IDLE_TIMEOUT_MINUTES, WORKER_GROUP  — as worker.pbs
+#
+# Registry: one JSON per model, named <jobid>__<served_name>.json, each
+# carrying reg_file + group so the gateway can route/reap per model.
+#
+# Constraints (guarded below):
+#   - single node only (co-hosting across nodes makes no sense)
+#   - sglang backend only for now
+###############################################################################
+#PBS -N LLM_MULTI
+#PBS -P PBS_PROJECT
+#PBS -q SCHEDULER_QUEUE
+#PBS -l select=1:ncpus=24:ngpus=1:mpiprocs=1:mem=300gb
+#PBS -l walltime=12:00:00
+#PBS -j oe
+#PBS -v MODEL_TOMLS,REGISTRY_DIR,IDLE_TIMEOUT_MINUTES,LLM_GATEWAY_BACKEND_DIR,LLM_GATEWAY_HOME,WORKER_GROUP,WALLTIME_SECONDS,LLMGW_REG_URL,LLMGW_REG_SECRET_FILE
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR:-${HOME}}"
+
+# Trace mode for diagnostics (PBS captures stdout/stderr via -j oe)
+set -x
+
+MODEL_TOMLS="${MODEL_TOMLS:?MODEL_TOMLS must be set (colon-separated TOML paths)}"
+REGISTRY_DIR="${REGISTRY_DIR:-/home/CLUSTER_USER/llm-gateway/state/workers}"
+IDLE_TIMEOUT_MINUTES="${IDLE_TIMEOUT_MINUTES:-60}"
+WORKER_GROUP="${WORKER_GROUP:-gateway-admin}"
+mkdir -p "${REGISTRY_DIR}"
+JID_SHORT="${PBS_JOBID%%.*}"
+
+# ============================ TOML reader (parametrized) =====================
+toml_get() {  # toml_get <file> <section> <key>
+    local file="$1" section="$2" key="$3"
+    awk -v s="${section}" -v k="${key}" '
+        $0 ~ "^[[:space:]]*\\["s"\\]"     { in_s = 1; next }
+        $0 ~ "^[[:space:]]*\\[[a-zA-Z]"   { in_s = 0 }
+        in_s && $1 ~ "^[[:space:]]*"k"[[:space:]]*$" {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*/, "", line)
+            if (line ~ /^"/) { sub(/^"/, "", line); sub(/".*$/, "", line) }
+            else { sub(/#.*$/, "", line); gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+            print line; exit
+        }
+    ' "${file}"
+}
+
+_validate() {
+    local name="$1" value="$2" pattern="$3"
+    [ -n "${value}" ] || { echo "ERROR: ${name} empty"; exit 1; }
+    [[ "${value}" =~ ${pattern} ]] || { echo "ERROR: ${name}='${value}' fails ${pattern}"; exit 1; }
+}
+
+# ============================ Parse every model ==============================
+IFS=':' read -r -a TOMLS <<< "${MODEL_TOMLS}"
+N=${#TOMLS[@]}
+[ "${N}" -ge 1 ] || { echo "ERROR: no TOMLs given"; exit 1; }
+
+declare -a M_NAME M_SERVED M_WEIGHTS M_TP M_MAXLEN M_MEMUTIL M_PORT M_PID \
+           M_LOG M_REG M_TOOLP M_REASONP M_KVDTYPE M_METRICS M_WTSEC M_MAXREQ
+CONTAINER_PATH=""
+
+for i in $(seq 0 $((N-1))); do
+    t="${TOMLS[$i]}"
+    [ -f "${t}" ] || { echo "ERROR: TOML not found: ${t}"; exit 1; }
+    backend=$(toml_get "${t}" backend name)
+    [ "${backend}" = "sglang" ] || { echo "ERROR: co-hosting supports sglang only (got ${backend} in ${t})"; exit 1; }
+
+    M_NAME[$i]=$(toml_get "${t}" model name)
+    M_SERVED[$i]=$(toml_get "${t}" gateway served_model_name)
+    [ -n "${M_SERVED[$i]}" ] || M_SERVED[$i]="${M_NAME[$i]}"
+    M_WEIGHTS[$i]=$(toml_get "${t}" model weights_dir)
+    M_TP[$i]=$(toml_get "${t}" backend_args tensor_parallel_size)
+    M_MAXLEN[$i]=$(toml_get "${t}" backend_args max_model_len)
+    M_MEMUTIL[$i]=$(toml_get "${t}" backend_args gpu_memory_utilization)
+    M_TOOLP[$i]=$(toml_get "${t}" backend_args tool_call_parser)
+    M_REASONP[$i]=$(toml_get "${t}" backend_args reasoning_parser)
+    M_KVDTYPE[$i]=$(toml_get "${t}" backend_args kv_cache_dtype)
+    M_METRICS[$i]=$(toml_get "${t}" backend_args enable_metrics)
+    M_MAXREQ[$i]=$(toml_get "${t}" backend_args max_running_requests)
+    M_CUSTOM[$i]=$(toml_get "${t}" backend_args custom_args)
+    M_PORT[$i]=$(( (RANDOM % 5000) + 31000 + i * 5000 ))   # disjoint ranges per model
+
+    # Real job walltime from worker_submit (includes group override) wins;
+    # the per-TOML value is only a fallback for hand-qsub'd jobs.
+    if [[ "${WALLTIME_SECONDS:-}" =~ ^[0-9]+$ ]] && [ "${WALLTIME_SECONDS:-0}" -gt 0 ]; then
+        M_WTSEC[$i]="${WALLTIME_SECONDS}"
+    else
+        wt=$(toml_get "${t}" pbs walltime)
+        if [[ "${wt}" =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+            M_WTSEC[$i]=$(( 10#${BASH_REMATCH[1]}*3600 + 10#${BASH_REMATCH[2]}*60 + 10#${BASH_REMATCH[3]} ))
+        else
+            M_WTSEC[$i]=0
+        fi
+    fi
+
+    _validate "model[$i].name"    "${M_NAME[$i]}"    '^[A-Za-z0-9._-]+$'
+    _validate "model[$i].served"  "${M_SERVED[$i]}"  '^[A-Za-z0-9._-]+$'
+    _validate "model[$i].weights" "${M_WEIGHTS[$i]}" '^/[A-Za-z0-9._/-]+$'
+    _validate "model[$i].tp"      "${M_TP[$i]}"      '^[0-9]+$'
+    _validate "model[$i].max_len" "${M_MAXLEN[$i]}"  '^[0-9]+$'
+    _validate "model[$i].memutil" "${M_MEMUTIL[$i]}" '^[0-9.]+$'
+    [ -n "${M_KVDTYPE[$i]}" ] && _validate "model[$i].kv_dtype" "${M_KVDTYPE[$i]}" '^(auto|bfloat16|fp8|fp8_e4m3|fp8_e5m2)$'
+    [ -d "${M_WEIGHTS[$i]}" ] || { echo "ERROR: weights dir missing: ${M_WEIGHTS[$i]}"; exit 1; }
+
+    # container from the first TOML (co-hosted models share one SIF)
+    if [ -z "${CONTAINER_PATH}" ]; then
+        c=$(toml_get "${t}" backend container)
+        ch=$(toml_get "${t}" backend container_home)
+        if [ -n "${c}" ] && [ -f "${c}" ]; then CONTAINER_PATH="${c}"
+        elif [ -n "${ch}" ] && [ -f "${ch}" ]; then CONTAINER_PATH="${ch}"
+        else echo "ERROR: container not found (${c} / ${ch})"; exit 1; fi
+    fi
+
+    M_REG[$i]="${REGISTRY_DIR}/${JID_SHORT}__${M_SERVED[$i]}.json"
+    M_LOG[$i]="${PBS_O_WORKDIR}/worker_${JID_SHORT}.${M_NAME[$i]}.log"
+done
+
+# mem-fraction semantics (empirical, SGLang v0.5.14): each process applies
+# its fraction to the FREE memory at its own start. With sequential boot,
+# model 0 gets frac0 x (whole GPU); model 1 gets frac1 x (what model 0
+# left); and so on. Fractions therefore do NOT sum — each must simply be
+# <= 0.95 individually. Whether the chain fits is a per-model check of
+# frac_i x free_i >= weights_i + pools_i, which only the boot itself (or
+# the capacity calculator, fed with measured free_i) can decide.
+for i in $(seq 0 $((N-1))); do
+    python3 - <<PY
+f = float("${M_MEMUTIL[$i]}")
+assert 0.05 <= f <= 0.95, f"model $i mem fraction {f} outside [0.05, 0.95]"
+PY
+done
+echo "[multi] per-model mem fractions: ${M_MEMUTIL[*]} (of remaining free mem, sequential)"
+
+cat <<HDR
+=========================================================
+JOBID       : ${PBS_JOBID}   GROUP: ${WORKER_GROUP}
+MODELS (${N}) : ${M_SERVED[*]}
+PORTS       : ${M_PORT[*]}
+MEM FRACS   : ${M_MEMUTIL[*]}
+CONTAINER   : ${CONTAINER_PATH}
+REGISTRY    : ${REGISTRY_DIR}
+=========================================================
+HDR
+
+# ============================ HF Token ======================================
+# Load HuggingFace token for downloading gated models (e.g. Flux.1, SD3.5).
+# Priority: per-group token file > gateway-wide default > none. Mirrors the
+# block in worker.pbs so co-hosted (cohost placement) jobs authenticate too.
+HF_TOKEN=""
+if [ -n "${HF_TOKEN_FILE:-}" ] && [ -f "${HF_TOKEN_FILE}" ]; then
+    HF_TOKEN="$(cat "${HF_TOKEN_FILE}" | tr -d '[:space:]')"
+    echo "[worker_multi.pbs] using per-group HF token from ${HF_TOKEN_FILE}"
+fi
+if [ -z "${HF_TOKEN}" ] && [ -f "${LLM_GATEWAY_HOME:-$HOME/CHECKOUT_ROOT/llm-gateway}/secrets/hf_token" ]; then
+    HF_TOKEN="$(cat "${LLM_GATEWAY_HOME:-$HOME/CHECKOUT_ROOT/llm-gateway}/secrets/hf_token" | tr -d '[:space:]')"
+    echo "[worker_multi.pbs] using gateway-wide HF token"
+fi
+if [ -n "${HF_TOKEN}" ]; then
+    export HF_TOKEN
+    echo "[worker_multi.pbs] HF_TOKEN set (${#HF_TOKEN} chars)"
+else
+    echo "[worker_multi.pbs] no HF token configured (gated models will fail to download)"
+fi
+
+# ============================ Backend library ================================
+BACKEND_DIR="${LLM_GATEWAY_BACKEND_DIR:-${LLM_GATEWAY_HOME:-$HOME/CHECKOUT_ROOT/llm-gateway}/pbs/_backends}"
+[ -f "${BACKEND_DIR}/sglang.sh" ] || { echo "ERROR: sglang.sh not in ${BACKEND_DIR}"; exit 1; }
+export VLLM_SIF="${CONTAINER_PATH}"
+# sglang.sh needs these set BEFORE sourcing (setup_env reads them)
+export WEIGHTS_DIR="${M_WEIGHTS[0]}" SERVED_NAME="${M_SERVED[0]}"
+export TP="${M_TP[0]}" PP=1 MAX_LEN="${M_MAXLEN[0]}" PORT="${M_PORT[0]}"
+export GPU_MEM_UTIL="${M_MEMUTIL[0]}"
+# shellcheck disable=SC1090
+source "${BACKEND_DIR}/sglang.sh"
+sglang_setup_env
+[ "${NNODES:-1}" -le 1 ] || { echo "ERROR: co-hosting is single-node only"; exit 1; }
+
+# ============================ Registry writers ===============================
+write_reg() {  # write_reg <idx> <state> [last_activity]
+    local i="$1" state="$2" last="${3:-null}"
+    REG_I="${M_REG[$i]}" \
+    MODEL_NAME_I="${M_NAME[$i]}" SERVED_I="${M_SERVED[$i]}" \
+    HOST_I="${HEAD_IP:-pending}" PORT_I="${M_PORT[$i]}" STATE_I="${state}" \
+    LAST_I="${last}" WTSEC_I="${M_WTSEC[$i]}" \
+    python3 - <<'PY'
+import json, os
+d = {
+    "jobid":                os.environ.get("PBS_JOBID", ""),
+    "model":                os.environ["MODEL_NAME_I"],
+    "served_model_name":    os.environ["SERVED_I"],
+    "host":                 os.environ["HOST_I"],
+    "port":                 int(os.environ["PORT_I"]),
+    "state":                os.environ["STATE_I"],
+    "started_at":           os.environ.get("STARTED_AT", ""),
+    "idle_timeout_minutes": int(os.environ.get("IDLE_TIMEOUT_MINUTES", "60")),
+    "walltime_seconds":     int(os.environ.get("WTSEC_I", "0") or 0),
+    "group":                os.environ.get("WORKER_GROUP", "gateway-admin"),
+    "reg_file":             os.path.basename(os.environ["REG_I"]),
+}
+la = os.environ.get("LAST_I", "null")
+d["last_activity"] = None if la in ("null", "") else int(la)
+tmp = os.environ["REG_I"] + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2)
+os.replace(tmp, os.environ["REG_I"])
+PY
+    self_register "${M_REG[$i]}"
+}
+
+# Phase 2 (2026-09-07): ALSO push each per-model record to the gateway (Postgres,
+# source=self). Same contract as worker.pbs: non-fatal; --no-alpn REQUIRED on the
+# compute-node -> gateway path (GOTCHAS #36); secret read from a 0600 file on the
+# NFS home, passed to the job only as a path. One POST per <jid>__<served>.json.
+self_register() {
+    local f="$1"
+    [ -n "${LLMGW_REG_URL:-}" ] && [ -r "${LLMGW_REG_SECRET_FILE:-/nonexistent}" ] && [ -f "$f" ] || return 0
+    curl --no-alpn -sS -m 5 -o /dev/null -X POST \
+        -H "Authorization: Bearer $(cat "${LLMGW_REG_SECRET_FILE}")" \
+        -H "Content-Type: application/json" --data-binary @"$f" \
+        "${LLMGW_REG_URL}" 2>>"${VLLM_LOG:-/dev/null}" || true
+}
+remove_regs() { for i in $(seq 0 $((N-1))); do rm -f "${M_REG[$i]}"; done; }
+
+STARTED_AT="$(date -Iseconds)"
+export STARTED_AT PBS_JOBID IDLE_TIMEOUT_MINUTES WORKER_GROUP
+BOOT_OK=0
+on_exit() {
+    [ "${_EXITING:-0}" = "1" ] && return || true
+    _EXITING=1; trap - EXIT INT TERM; set +e
+    local final="stopped"; [ "${BOOT_OK}" = "0" ] && final="failed"
+    for i in $(seq 0 $((N-1))); do write_reg "$i" "${final}"; done
+    for i in $(seq 0 $((N-1))); do
+        [ -n "${M_PID[$i]:-}" ] && kill -0 "${M_PID[$i]}" 2>/dev/null && {
+            kill -INT "${M_PID[$i]}" 2>/dev/null; }
+    done
+    sleep 5
+    for i in $(seq 0 $((N-1))); do
+        [ -n "${M_PID[$i]:-}" ] && kill -KILL "${M_PID[$i]}" 2>/dev/null || true
+    done
+    sleep 2
+    remove_regs
+}
+trap on_exit EXIT INT TERM
+
+# ============================ Launch (sequential) ============================
+# Sequential boot: model i finishes loading before i+1 starts, avoiding a
+# simultaneous weight-load host-memory spike and giving deterministic HBM
+# carve-up (largest first is the convention — order them in MODEL_TOMLS).
+for i in $(seq 0 $((N-1))); do
+    write_reg "$i" "pending"
+    export WEIGHTS_DIR="${M_WEIGHTS[$i]}" SERVED_NAME="${M_SERVED[$i]}"
+    export TP="${M_TP[$i]}" PP=1 MAX_LEN="${M_MAXLEN[$i]}" PORT="${M_PORT[$i]}"
+    export GPU_MEM_UTIL="${M_MEMUTIL[$i]}"
+    export TOOL_CALL_PARSER="${M_TOOLP[$i]}" REASONING_PARSER="${M_REASONP[$i]}"
+    export KV_CACHE_DTYPE="${M_KVDTYPE[$i]}" ENABLE_METRICS="${M_METRICS[$i]}"
+    export MAX_RUNNING_REQUESTS="${M_MAXREQ[$i]}"
+    export ATTENTION_BACKEND="" ENABLE_HICACHE="" HICACHE_RATIO="" HICACHE_IO_BACKEND=""
+    export VLLM_LOG="${M_LOG[$i]}"
+    export READY_TIMEOUT_S=1500
+    unset VLLM_PID
+    echo "==== launching model $((i+1))/${N}: ${M_SERVED[$i]} (port ${M_PORT[$i]}, frac ${M_MEMUTIL[$i]}) ===="
+    export CUSTOM_ARGS="${M_CUSTOM[$i]}"
+    sglang_launch_server
+    M_PID[$i]="${VLLM_PID}"
+    sglang_wait_server_ready
+    write_reg "$i" "ready" "$(date +%s)"
+    echo "==== ${M_SERVED[$i]} READY at ${HEAD_IP}:${M_PORT[$i]} ===="
+done
+BOOT_OK=1
+
+# ============================ Combined idle loop =============================
+# Job exits only when EVERY model has been idle >= IDLE_TIMEOUT_MINUTES.
+# Per-model activity via sglang:num_running_reqs / generation_tokens_total.
+IDLE_TIMEOUT_S=$(( IDLE_TIMEOUT_MINUTES * 60 ))
+declare -a LAST_ACTIVE LAST_TOK
+now=$(date +%s)
+for i in $(seq 0 $((N-1))); do LAST_ACTIVE[$i]=${now}; LAST_TOK[$i]=-1; done
+
+metric_sum() {
+    local name="$1" body="$2"
+    awk -v n="${name}" '$0 ~ "^"n"[ {]" { t += $NF + 0 } END { printf("%d\n", t) }' <<< "${body}" 2>/dev/null || echo 0
+}
+
+while true; do
+    sleep 30
+    now=$(date +%s)
+    all_idle=1
+    any_alive=0
+    for i in $(seq 0 $((N-1))); do
+        kill -0 "${M_PID[$i]}" 2>/dev/null || continue
+        any_alive=1
+        body="$(curl -fsS --max-time 5 "http://${HEAD_IP}:${M_PORT[$i]}/metrics" 2>/dev/null || true)"
+        if [ -n "${body}" ]; then
+            running=$(metric_sum "sglang:num_running_reqs" "${body}")
+            queued=$(metric_sum "sglang:num_queue_reqs" "${body}")
+            gen=$(metric_sum "sglang:generation_tokens_total" "${body}")
+            if [ "${running:-0}" -gt 0 ] || [ "${queued:-0}" -gt 0 ] || \
+               { [ "${gen}" != "${LAST_TOK[$i]}" ] && [ "${gen:-0}" -gt 0 ]; }; then
+                LAST_ACTIVE[$i]=${now}
+                LAST_TOK[$i]=${gen}
+                write_reg "$i" "ready" "${now}" 2>/dev/null || true
+            fi
+        fi
+        idle_for=$(( now - LAST_ACTIVE[$i] ))
+        [ "${idle_for}" -lt "${IDLE_TIMEOUT_S}" ] && all_idle=0
+    done
+    [ "${any_alive}" = "0" ] && { echo "==== all model processes died; exiting ===="; break; }
+    # IDLE_TIMEOUT_MINUTES=0 -> perpetual: never exit on idle (the gateway's
+    # pre-walltime replacement loop chains successor jobs instead).
+    [ "${IDLE_TIMEOUT_S}" -gt 0 ] && [ "${all_idle}" = "1" ] && { echo "==== all ${N} models idle >= ${IDLE_TIMEOUT_S}s; exiting ===="; break; }
+done
+
+echo "==== worker_multi ${PBS_JOBID} stopping ===="

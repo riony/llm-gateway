@@ -1,0 +1,61 @@
+# Gemma 4 31B instruct — demo "larger" model (cross-family vs Qwen).
+# Multimodal (image-text-to-text), arch=gemma4, license apache-2.0 (ungated).
+# Sized for CO-HOSTING with qwen3.5-9b on ONE H200: bf16 weights ~62 GB,
+# gpu_memory_utilization 0.60 leaves the co-tenant its 0.22 + headroom.
+# SGLang v0.5.14 arch support verified at first boot (fallback: gemma-3-27b-it).
+
+[model]
+name           = "gemma-4-31b"
+display_name   = "Gemma 4 31B IT (demo)"
+hf_repo        = "google/gemma-4-31B-it"
+parameters_b   = 31
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/gemma-4-31b-it"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "200gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 32768     # demo co-host: keeps KV pool small; hybrid arch pools are the constraint
+trust_remote_code      = true
+gpu_memory_utilization = 0.62      # co-host share; 0.90 if run standalone
+# gemma4 is a HYBRID-attention arch: per-request mamba/linear-attn state is
+# ~49 MB/slot allocated up front. SGLang's default slot count (~2048) needs
+# ~100 GB just for that — cap slots to what the demo actually serves.
+max_running_requests   = 32
+enable_metrics         = true
+# Tool/reasoning parsers deliberately unset for the demo — verify SGLang's
+# registered parser names for gemma4 before enabling (wrong name = boot fail).
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal <think> tags. Both verified on qwen3-4b before this rollout:
+# tool_call PASS (args parsed), reasoning PASS (split into reasoning_content).
+tool_call_parser       = "auto"
+reasoning_parser       = "gemma4"
+
+[resources]                        # capacity-calculator inputs
+weights_gb   = 62
+min_gpus     = 1
+mem_fraction = 0.62
+# kv_gb_per_1k_tok: filled from first boot log (max_total_num_tokens)
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "gemma-4-31b"

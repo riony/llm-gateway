@@ -1,0 +1,103 @@
+# GLM-5.3 (full) — 753B FP8 MoE, glm_moe_dsa arch.
+#
+# ARCHITECTURE (verified from HF config.json 2026-08-28):
+#   - model_type = glm_moe_dsa / GlmMoeDsaForCausalLM — IDENTICAL architecture to
+#     GLM-5.2 (same base model; "every gain comes from post-training"). NOT the
+#     glm5_next architecture used by GLM-5.3-Flash. config.json is byte-for-byte
+#     identical to GLM-5.2-FP8 except transformers_version (5.12.0 -> 5.15.0).
+#   - 753B total, 78 layers, 256 routed + 1 shared experts (top-8 active),
+#     hidden 6144, vocab 154880, 1M context, native FP8 (e4m3, block 128x128).
+#   - Weights = 755.66 GB FP8 (141 safetensors shards).
+#
+# SERVING RECIPE = GLM-5.2 recipe (same SIF sglang_v0515.sif, same glm_moe_dsa
+# support), NOT the GLM-5.3-Flash recipe. The flash SIF (sglang-glm53-flash.sif)
+# is a day-0 glm5_next build that will NOT load GlmMoeDsaForCausalLM.
+#
+# TP=8 single-node (8xH200): 755.66 GB / 8 = 94.5 GB/GPU — same footprint as
+# GLM-5.2 (753B@TP=8), proven stable at mem_fraction 0.85.
+#
+# NEW in GLM-5.3 (vs 5.2): chat-template `reasoning_effort` (low/high/max) +
+# `clear_thinking` (default false). Thinking is always-on at the checkpoint;
+# clear_thinking=true strips it in chat scenarios. Reasoning parser glm45,
+# tool parser glm47 (same as 5.2).
+
+[model]
+name           = "glm-5.3"
+display_name   = "GLM 5.3 (753B MoE, native FP8, 1M ctx)"
+hf_repo        = "zai-org/GLM-5.3"
+parameters_b   = 753
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/glm-5.3"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.18"          # 2026-09-14: v0.5.18 + --disable-prefill-cuda-graph (see custom_args)
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_v0518.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 8
+ncpus          = 96
+mem            = "2000gb"   # = what production has run since 09-11 (62794); the head copy said
+                             # 2000gb before git became the source of truth, git said 1000gb
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 8
+pipeline_parallel_size = 1
+max_model_len          = 503040    # == measured max_total_num_tokens (same as glm-5.2)
+trust_remote_code      = true
+gpu_memory_utilization = 0.90
+
+# FP8 KV cache (same proven config as glm-5.2; 2x bf16 capacity).
+kv_cache_dtype         = "fp8_e4m3"
+# attention_backend left unset (= DSA auto-dispatch, same as glm-5.2).
+
+# Tool / reasoning parsers — same SGLang-registered names as glm-5.2.
+enable_auto_tool_choice = true
+tool_call_parser        = "glm47"
+reasoning_parser        = "glm45"
+
+enable_thinking_default  = true
+reasoning_effort_default = "max"
+
+max_running_requests     = 40
+
+enable_metrics = true
+
+# EAGLE MTP spec decode (aggressive 5-1-6) — cell F winner of the 2026-09-08
+# concurrency matrix (references/glm53-concurrency-matrix.md): spec_accept_length
+# 1.95 -> 3.28, warm 48K-agent steps 2-9x faster under load, quality 10/10,
+# long-output integrity CLEAN. RS dropped — F as measured; RS+5-1-6 untested.
+# benchmark note: thinking is always-on; on hard closed-ended questions the
+# thinking can exhaust max_gen_toks -> empty content. clear_thinking=true +
+# reasoning_effort controls the budget (new GLM-5.3 knob).
+# --disable-prefill-cuda-graph (2026-09-14): v0.5.18 turns prefill CUDA graphs on
+# ("breakable"; v0.5.15 had them off). With them on, low-effort GLM reasons long far more
+# often and writes a second </think> into content (5/20 vs 0/20 on v0.5.15). Off: 0/56 on
+# short prompts, 3/24 on long ones (v0.5.15: 5/24), same gate, c8 wall 77 s vs 154 s.
+# Canary 64591 served 233 requests, 0 errors. docs/benchmarks/2026-09-13_glm53-hicache-round2.md
+# HiCache write_back (promoted 2026-09-15, v0.3.38). A host-memory KV tier, 2x the GPU pool
+# (~1.16M tokens; the GPU pool drops 661,888 -> 581,888, still > max_model_len), with the
+# write_back policy. worker.pbs has no write-policy key, so the policy is in custom_args.
+# Canary 64723 ran 12 h beside the no-HiCache 64591 (09-14 11:02-23:00):
+#   requests:                     4,371 vs 2,560
+#   errors:                       0 vs 5
+#   latency p90:                  11.6 s vs 13.3 s
+#   ms per output token (p50):    7.2 vs 7.4
+#   cold (recomputed) prefill:    2.2% vs 6.6%
+#   garbled guard probes:         0 of 72
+# The hit-rate gap is flattered by routing (the newest worker takes ties). The controlled
+# evidence is GLMHCV2: ~0.87 combined hit at c20 for 2 h, no drift.
+# See docs/benchmarks/2026-09-13_glm53-hicache-round2.md.
+enable_hicache         = true
+hicache_ratio          = 2
+hicache_io_backend     = "kernel"
+custom_args = "--chunked-prefill-size 8192 --speculative-algorithm EAGLE --speculative-num-steps 5 --speculative-eagle-topk 1 --speculative-num-draft-tokens 6 --disable-prefill-cuda-graph --hicache-write-policy write_back"
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "glm-5.3"

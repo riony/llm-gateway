@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""llmgw-canary-probe — garbled-output check against ONE worker (canary guard).
+
+Runs on the cluster head: worker host:port (from the registry JSON) is only
+reachable there. Three deterministic checks, temperature 0:
+
+  1. numbered list 1..256 (fixed phrase per line)
+  2. reverse-copy of 120 random 5-digit numbers (fixed seed) — random digits
+     defeat speculative drafts, so the verify ROLLBACK path runs
+  3. multi-turn tool call (a prior tool_calls turn is in the history)
+
+"Garbled" = a defect signature, not an ordinary model slip:
+  numbered list — its first run (until the numbering restarts) is not exactly
+                  1..256, or finish != stop
+  reverse-copy  — a number that is not in the source list, a line mixing digits
+                  with other characters, fewer than 90% of the numbers aligned in
+                  order in the FIRST copy, or finish != stop
+  tool call     — no call with flat {"command": ...} arguments
+Logged only (both models do these without any speculative or container change,
+docs/benchmarks/2026-09-13_*): a few omitted numbers, plain-text lines, and
+GLM-5.3 printing the whole list twice.
+
+usage: llmgw-canary-probe --jobid 64300 [--registry-dir DIR] [--timeout S]
+       llmgw-canary-probe --self-test
+       llmgw-canary-probe --count-others --jobid 64300 --model glm-5.3
+         (prints how many OTHER ready workers serve that model; used by
+          llmgw-canary-watch before any qdel, so it never kills the only one)
+exit:  0 clean · 2 garbled · 3 could not run (worker gone, not ready,
+       unreachable, HTTP error). Prints one JSON line.
+"""
+import argparse, collections, difflib, json, os, random, re, sys, time, urllib.request
+
+
+def score_numbered(text, n):
+    seq = [int(ln.split(":")[0].strip()) for ln in text.splitlines() if ln.split(":")[0].strip().isdigit()]
+    first = seq[:1]
+    for x in seq[1:]:
+        if x <= first[-1]:
+            break                      # numbering restarted: a repeated list, score the first run
+        first.append(x)
+    d = {"numbered": len(seq), "first_run": len(first), "restarted": len(first) < len(seq),
+         "first_run_exact": first == list(range(1, n + 1))}
+    return (not d["first_run_exact"]), d
+
+
+def score_rcopy(text, nums):
+    n = len(nums)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("```")]
+    got = [ln for ln in lines if ln.isdigit()]
+    mixed = [ln for ln in lines if not ln.isdigit() and re.search(r"\d", ln)]
+    want = nums[::-1]
+    first = got[:n + max(5, n // 20)]
+    aligned = sum(b.size for b in difflib.SequenceMatcher(None, first, want, autojunk=False).get_matching_blocks())
+    src = set(nums)
+    text = [ln for ln in lines if not ln.isdigit() and not re.search(r"\d", ln)]
+    d = {"digit_lines": len(got), "text_lines": len(text), "mixed_lines": len(mixed),
+         "mixed_examples": [ln[:80] for ln in mixed[:3]], "text_examples": [ln[:80] for ln in text[:3]],
+         "foreign": sum(1 for x in got if x not in src), "aligned_first_copy": aligned,
+         "missing_first_copy": n - aligned, "repeated_list": len(got) >= 2 * n - 5}
+    garbled = bool(d["foreign"] or d["mixed_lines"] or aligned < 0.9 * n)
+    return garbled, d
+
+
+def self_test():
+    rnd = random.Random(1)
+    nums = [str(rnd.randint(10000, 99999)) for _ in range(120)]
+    rev = nums[::-1]
+    J = "\n".join
+    cases = [
+        ("rcopy perfect", score_rcopy(J(rev), nums)[0], False),
+        ("rcopy header text line", score_rcopy("Here is the reversed list:\n" + J(rev), nums)[0], False),
+        ("rcopy whole list twice (GLM)", score_rcopy(J(rev) + "\n---\n" + J(rev), nums)[0], False),
+        ("rcopy 3 omissions", score_rcopy(J(rev[:40] + rev[43:]), nums)[0], False),
+        ("rcopy one wrong digit", score_rcopy(J(rev[:60] + ["12345" if rev[60] != "12345" else "54321"] + rev[61:]), nums)[0], True),
+        ("rcopy mangled line", score_rcopy(J(rev[:60] + ["123a45"] + rev[61:]), nums)[0], True),
+        ("rcopy half missing", score_rcopy(J(rev[:60]), nums)[0], True),
+        ("numbered perfect", score_numbered(J("%d: apples" % i for i in range(1, 257)), 256)[0], False),
+        ("numbered list twice", score_numbered(J("%d: apples" % i for i in list(range(1, 257)) * 2), 256)[0], False),
+        ("numbered duplicate line", score_numbered(J("%d: apples" % i for i in [1, 2, 2] + list(range(3, 257))), 256)[0], True),
+        ("numbered gap", score_numbered(J("%d: apples" % i for i in range(1, 257) if i != 100), 256)[0], True),
+    ]
+    bad = [(name, got, want) for name, got, want in cases if got != want]
+    for name, got, want in cases:
+        print("%-30s garbled=%-5s expected=%-5s %s" % (name, got, want, "ok" if got == want else "FAIL"))
+    sys.exit(1 if bad else 0)
+
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--jobid")
+ap.add_argument("--registry-dir", default=os.path.expanduser("<gateway-checkout>/state/workers"))
+ap.add_argument("--timeout", type=int, default=1200)
+ap.add_argument("--self-test", action="store_true")
+ap.add_argument("--count-others", action="store_true")
+ap.add_argument("--model")
+a = ap.parse_args()
+if a.self_test:
+    self_test()
+if a.count_others:
+    import glob
+    me = (a.jobid or "").split(".")[0]
+    n = 0
+    for f in glob.glob(os.path.join(a.registry_dir, "[0-9]*.json")):
+        try:
+            d = json.load(open(f))
+        except Exception:
+            continue
+        if (os.path.basename(f).split(".")[0] != me and a.model
+                and d.get("served_model_name") == a.model and d.get("state") == "ready"):
+            n += 1
+    print(n)
+    sys.exit(0)
+if not a.jobid:
+    ap.error("--jobid is required")
+jid = a.jobid.split(".")[0]
+out = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "jobid": jid}
+
+
+def done(code, **kw):
+    out.update(kw)
+    out["exit"] = code
+    print(json.dumps(out))
+    sys.exit(code)
+
+
+try:
+    reg = json.load(open(os.path.join(a.registry_dir, jid + ".json")))
+except Exception as e:
+    done(3, error="no registry entry: %s" % str(e)[:120])
+if reg.get("state") != "ready":
+    done(3, error="worker state %r" % reg.get("state"))
+base = "http://%s:%s/v1/chat/completions" % (reg["host"], reg["port"])
+model = reg.get("served_model_name")
+out["model"] = model
+
+
+def post(body):
+    req = urllib.request.Request(base, data=json.dumps(body).encode(),
+                                 headers={"Content-Type": "application/json"})
+    return json.load(urllib.request.urlopen(req, timeout=a.timeout))
+
+
+checks, garbled = {}, []
+try:
+    n = 256
+    ch = post({"model": model, "temperature": 0.0, "max_tokens": n * 6 + 8000, "reasoning_effort": "low",
+               "messages": [{"role": "user", "content":
+                             "Output a numbered list from 1 to %d. Each line must be exactly: "
+                             "'N: apples' where N is the number. Nothing else." % n}]})["choices"][0]
+    g, d = score_numbered(ch["message"].get("content") or "", n)
+    d["finish"] = ch.get("finish_reason")
+    checks["numbered_256"] = d
+    if g or d["finish"] != "stop":
+        garbled.append("numbered_256")
+
+    rnd = random.Random(4242)
+    nums = [str(rnd.randint(10000, 99999)) for _ in range(120)]
+    ch = post({"model": model, "temperature": 0.0, "max_tokens": 120 * 10 + 20000, "reasoning_effort": "low",
+               "messages": [{"role": "user", "content":
+                             "Here is a list of %d numbers, one per line:\n%s\n\nOutput the same "
+                             "numbers in REVERSE order (the last number first), one per line, digits "
+                             "only, nothing else." % (len(nums), "\n".join(nums))}]})["choices"][0]
+    g, d = score_rcopy(ch["message"].get("content") or "", nums)
+    d["finish"] = ch.get("finish_reason")
+    checks["rcopy_120"] = d
+    if g or d["finish"] != "stop":
+        garbled.append("rcopy_120")
+
+    tools = [{"type": "function", "function": {
+        "name": "run_shell", "description": "Run a shell command and return its output.",
+        "parameters": {"type": "object", "properties": {"command": {"type": "string"}},
+                       "required": ["command"]}}}]
+    msgs = [{"role": "system", "content": "You are a coding agent. Use the run_shell tool for every action."},
+            {"role": "user", "content": "List the files in the current directory."},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
+             "function": {"name": "run_shell", "arguments": json.dumps({"command": "ls -la"})}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "README.md\nmain.py\n"},
+            {"role": "user", "content": "Now show the first 20 lines of main.py."}]
+    ch = post({"model": model, "messages": msgs, "tools": tools, "tool_choice": "auto",
+               "max_tokens": 16384, "temperature": 0.0})["choices"][0]   # thinking models reason first
+    tcs = ch["message"].get("tool_calls") or []
+    try:
+        args = json.loads(tcs[0]["function"]["arguments"]) if tcs else None
+    except ValueError:
+        args = None
+    flat = isinstance(args, dict) and isinstance(args.get("command"), str)
+    checks["toolcall"] = {"calls": len(tcs), "flat": flat, "finish": ch.get("finish_reason")}
+    if not flat:
+        garbled.append("toolcall")
+except Exception as e:
+    done(3, error=str(e)[:200], checks=checks)
+
+done(2 if garbled else 0, clean=not garbled, garbled=garbled, checks=checks)

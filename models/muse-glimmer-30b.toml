@@ -1,0 +1,49 @@
+# Meta Muse-Glimmer 30B — multimodal (MuseGlimmerForConditionalGeneration).
+# Downloaded 2026-08-16 on dm1, 56G / 2 shards. vision_config + text_config present.
+# text+image chat; served via sglang (vision handled by the model's own encoder,
+# chat completion path carries image content inline — model_type stays "text").
+#
+# SIZING: 56G fits a single H200 141GB. 1 node, 1 GPU.
+#
+# BOOT RISK: MuseGlimmerForConditionalGeneration is a very new arch — Confirm the
+# sglang build implements it before production. Requires trust_remote_code.
+
+[model]
+name           = "muse-glimmer-30b"
+display_name   = "Meta Muse Glimmer 30B (multimodal)"
+hf_repo        = "meta-llama/Muse-Glimmer-30B"
+parameters_b   = 30
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/muse-glimmer-30b"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_dev-nemotron3-5-lightning.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 32
+mem            = "250gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 65536
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+enable_metrics         = true
+
+reasoning_parser       = "auto"
+tool_call_parser       = "auto"
+
+custom_args = ""
+
+[gateway]
+idle_timeout_minutes   = 20
+served_model_name      = "muse-glimmer-30b"

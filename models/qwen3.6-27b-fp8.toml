@@ -1,0 +1,53 @@
+# Qwen3.6-27B FP8. 27GB weights, easily 1x H200.
+# Full 262K context supported on 1 GPU.
+# Estimated VRAM: 27GB weights + ~6GB KV(262K) + 5GB framework = 38GB / 141GB
+
+# Requires preprocessor_config.json in weights dir for image input.
+# MULTIMODAL: VLM (text+image+video). SGLang auto-detects from config.json.
+[model]
+name           = "qwen3.6-27b-fp8"
+display_name   = "Qwen3.6 27B FP8 (Dense)"
+hf_repo        = "Qwen/Qwen3.6-27B-FP8"
+parameters_b   = 27
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3.6-27b-fp8"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "120gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 262144
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+enable_metrics         = true
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal  thinking tags.
+# tool_call_parser MUST be "qwen3_coder" for this qwen3.6 model, NOT "auto"
+# (verified 2026-08-18, SWE-bench agent returned tool_calls=null + raw XML with
+# "auto"): qwen3.6 emits Qwen3-Coder XML calls (see qwen3.6-35b TOML note) which
+# "auto" leaves as raw text -> agents can't use tools. qwen3-4b IS the model that
+# correctly uses "auto"; this 27b had been copy-pasted from the 4b config.
+tool_call_parser       = "qwen3_coder"
+reasoning_parser       = "qwen3"
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "qwen3.6-27b-fp8"

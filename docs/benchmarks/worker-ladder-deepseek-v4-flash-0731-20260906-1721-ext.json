@@ -1,0 +1,34 @@
+{
+ "model": "deepseek-v4-flash-0731",
+ "max_tokens": 256,
+ "repeats": 1,
+ "ts": "2026-09-06T17:22:31+0800",
+ "rows": [
+  {
+   "concurrency": 64,
+   "requests": 64,
+   "errors": 0,
+   "error_kinds": [],
+   "aggregate_tok_s": 3356.6,
+   "per_stream_tok_s_p50": 71.5,
+   "per_stream_tok_s_p10": 63.3,
+   "ttft_p50_s": 0.92,
+   "ttft_p99_s": 1.07,
+   "wall_p99_s": 4.9,
+   "out_tokens_mean": 256
+  },
+  {
+   "concurrency": 128,
+   "requests": 128,
+   "errors": 0,
+   "error_kinds": [],
+   "aggregate_tok_s": 4597.2,
+   "per_stream_tok_s_p50": 51.1,
+   "per_stream_tok_s_p10": 45.3,
+   "ttft_p50_s": 1.46,
+   "ttft_p99_s": 2.06,
+   "wall_p99_s": 7.1,
+   "out_tokens_mean": 256
+  }
+ ]
+}

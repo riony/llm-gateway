@@ -1,0 +1,40 @@
+# Z-Image-Turbo — image generation via ComfyUI.
+# https://huggingface.co/Tongyi-MAI/Z-Image-Turbo (Comfy-Org repack: Comfy-Org/z_image_turbo)
+#
+# 6B single-stream DiT (Apache 2.0), 8-step turbo → sub-second-class generation.
+# BF16: 12.3 GB unet + 7.5 GB Qwen3-4B encoder + 0.3 GB VAE.
+# Grassroots-verified 2026-09-21 on ComfyUI 0.37.0 (smoke: 1024x1024 in 15s).
+
+[model]
+name           = "z-image-turbo"
+display_name   = "Z-Image Turbo (6B, 8-step, Apache 2.0)"
+model_type     = "image_gen"
+hf_repo        = "Comfy-Org/z_image_turbo"
+parameters_b   = 6
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/z-image-turbo"
+default_resolution = "1024x1024"
+
+[backend]
+name           = "comfyui"
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "z-image-turbo"

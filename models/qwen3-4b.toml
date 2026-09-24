@@ -1,0 +1,60 @@
+# Qwen3 4B (tiny variant) — smallest Qwen3 for class demos.
+# Dense model, thinking+instruct modes, 256K context.
+# Ungated. Fits on a fraction of one H200.
+
+# Requires preprocessor_config.json in weights dir for image input.
+# MULTIMODAL: VLM (text+image+video). SGLang auto-detects from config.json.
+[model]
+name           = "qwen3-4b"
+display_name   = "Qwen3 4B (tiny)"
+hf_repo        = "Qwen/Qwen3-4B"
+parameters_b   = 4
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3-4b"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 8
+mem            = "64gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 32768
+trust_remote_code      = true
+gpu_memory_utilization = 0.50
+max_running_requests   = 64
+enable_metrics         = true
+
+# tool_call_parser (2026-08-04): without this SGLang never converts the model's
+# native tool-call output into OpenAI `tool_calls` — the call is emitted as raw
+# TEXT in `content` and `tool_calls` stays null, so every OpenAI-compatible
+# client silently gets no tool call (reproduced: qwen3.6 returned
+# '[{"name":"get_weather","parameters":{"city":"Singapore"}}]' as content even
+# with tool_choice="required"). Found by scripts/eval/smoke.py.
+# "auto" asks SGLang to detect the format from the chat template, which is the
+# right default for the Qwen family (<tool_call> XML wrapper). Verified on this
+# model first before rolling out to the other 25 affected TOMLs.
+tool_call_parser       = "auto"
+
+# reasoning_parser (2026-08-04): without it Qwen3's thinking block leaks into
+# the user-visible content field as literal "<think>...</think>" text instead
+# of being split out into `reasoning_content` (caught by smoke.py's `reasoning`
+# check). "qwen3" is the family-specific parser; preferred over "auto" here
+# because Qwen3 emits plain <think> tags that a template-sniffing detector can
+# miss when the template does not declare them.
+reasoning_parser       = "qwen3"
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "qwen3-4b"

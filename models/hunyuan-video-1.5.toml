@@ -1,0 +1,41 @@
+# HunyuanVideo-1.5 (8.3B dense DiT, 720p T2V)
+# https://huggingface.co/hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v
+#
+# Fits easily on a single H200 (141GB). Served via vLLM-Omni which
+# provides native OpenAI-compatible /v1/videos endpoint.
+# Alternative to LTX-Video (ComfyUI) — higher quality, larger model.
+
+[model]
+name           = "hunyuan-video-1.5"
+display_name   = "HunyuanVideo 1.5 (8.3B, 720p T2V)"
+model_type     = "video_gen_native"
+hf_repo        = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v"
+parameters_b   = 8.3
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/hunyuan-video-1.5-720p-t2v"
+default_resolution = "1280x720"
+
+[backend]
+name           = "vllm_omni"
+container      = "/SHARED_STORAGE/applications/containers/vllm-omni.sif"
+container_home = "/SHARED_STORAGE/applications/containers/vllm-omni.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "100gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 8192
+gpu_memory_utilization = 0.85
+trust_remote_code      = true
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "hunyuan-video-1.5"

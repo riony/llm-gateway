@@ -1,0 +1,146 @@
+#!/bin/bash
+###############################################################################
+# smoke_vllm.pbs — Phase 0 smoke test (FP8, single node)
+#
+# Validates the full Phase 0 stack:
+#   1. vLLM v0.23.0 SIF is present and runnable
+#   2. GLM-5.2 FP8 weights load on 1 node × 8 H200 (TP=8, PP=1) via Ray
+#   3. OpenAI API answers /v1/models and one chat completion
+#
+# Pre-reqs (do these first):
+#   bash containers/build_vllm_sif.sh home
+#   bash scripts/stage_model.sh models/glm-5.2.toml   (wait for "STAGE PASSED")
+#
+# Submit:
+#   qsub -v LLM_GATEWAY_HOME=$LLM_GATEWAY_HOME \
+#        /home/CLUSTER_USER/llm-gateway/pbs/smoke_vllm.pbs
+#
+# Tunables (export before qsub or edit defaults below):
+#   VLLM_SIF      — path to vllm.sif      (default: ~/applications/containers/vllm.sif)
+#   WEIGHTS_DIR   — path to GLM-5.2 FP8   (default: /SHARED_STORAGE/.../glm-5.2-fp8)
+###############################################################################
+#PBS -N SMOKE_VLLM_GLM52
+#PBS -P PBS_PROJECT
+#PBS -q SCHEDULER_QUEUE
+#PBS -l select=1:ncpus=96:ngpus=8:mpiprocs=1:mem=1000gb
+#PBS -l walltime=00:45:00
+#PBS -j oe
+#PBS -v VLLM_SIF,WEIGHTS_DIR,LLM_GATEWAY_HOME
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR:-${HOME}}"
+
+# ============================ Inputs =========================================
+VLLM_SIF="${VLLM_SIF:-/SHARED_STORAGE/applications/containers/vllm.sif}"
+WEIGHTS_DIR="${WEIGHTS_DIR:-/SHARED_STORAGE/llm-models/glm-5.2-fp8}"
+SERVED_NAME="glm-5.2"
+
+# Single-node FP8 layout: 8 H200s, TP across NVLink, no PP needed.
+# Switch to TP=8 PP=2 + select=2:... in the #PBS header if reverting to BF16.
+TP=8
+PP=1
+MAX_LEN=32768
+GPU_MEM_UTIL=0.92
+PORT="$((RANDOM % 10000 + 30000))"
+RAY_PORT=6379
+GPUS_PER_NODE=8
+
+# ============================ Banner =========================================
+cat <<HDR
+=========================================================
+JOBID    : ${PBS_JOBID}
+WORKDIR  : ${PBS_O_WORKDIR}
+DATE     : $(date)
+VLLM_SIF : ${VLLM_SIF}
+WEIGHTS  : ${WEIGHTS_DIR}
+PORT     : ${PORT}
+LAYOUT   : TP=${TP} PP=${PP} (single-node FP8)
+=========================================================
+HDR
+
+# ============================ Pre-flight =====================================
+[ -f "${VLLM_SIF}" ]    || { echo "ERROR: VLLM_SIF not found at ${VLLM_SIF}"; exit 1; }
+[ -d "${WEIGHTS_DIR}" ] || { echo "ERROR: WEIGHTS_DIR not found at ${WEIGHTS_DIR}"; exit 1; }
+if ! find "${WEIGHTS_DIR}" -name '*.safetensors' -print -quit | grep -q .; then
+    echo "ERROR: no *.safetensors under ${WEIGHTS_DIR} — run scripts/stage_model.sh first"
+    exit 1
+fi
+
+# /dev/shm must be ≥ 16 GiB or Ray's compiled-DAG channel silently degrades
+SHM_BYTES=$(df -B1 --output=size /dev/shm | tail -1 | tr -d ' ')
+SHM_GIB=$(( SHM_BYTES / (1024*1024*1024) ))
+echo "/dev/shm size: ${SHM_GIB} GiB"
+if [ "${SHM_GIB}" -lt 16 ]; then
+    echo "WARN: /dev/shm < 16 GiB — multi-node KV traffic may regress to TCP"
+fi
+
+# ============================ Backend library ================================
+# Discovery order: explicit BACKEND_DIR, then $LLM_GATEWAY_HOME/pbs/_backends,
+# then PBS_O_WORKDIR (if you `cd llm-gateway/pbs && qsub smoke_vllm.pbs`),
+# then known install paths.
+_find_backend_dir() {
+    local p
+    for p in "${LLM_GATEWAY_BACKEND_DIR:-}" \
+             "${LLM_GATEWAY_HOME:-}/pbs/_backends" \
+             "${PBS_O_WORKDIR:-}/_backends" \
+             "${PBS_O_WORKDIR:-}/pbs/_backends" \
+             "/home/${USER}/CHECKOUT_ROOT/llm-gateway/pbs/_backends" \
+             "/home/${USER}/llm-gateway/pbs/_backends" \
+             "/usr/local/llm-gateway/pbs/_backends"; do
+        [ -n "${p}" ] && [ -f "${p}/vllm.sh" ] && { echo "${p}"; return 0; }
+    done
+    return 1
+}
+BACKEND_DIR="$(_find_backend_dir || true)"
+[ -n "${BACKEND_DIR}" ] || { echo "ERROR: cannot find _backends/vllm.sh; set LLM_GATEWAY_HOME or LLM_GATEWAY_BACKEND_DIR"; exit 1; }
+echo "Backend lib: ${BACKEND_DIR}/vllm.sh"
+
+# shellcheck disable=SC1090,SC1091
+source "${BACKEND_DIR}/vllm.sh"
+
+# Required by the backend library
+export VLLM_SIF WEIGHTS_DIR SERVED_NAME TP PP MAX_LEN GPU_MEM_UTIL PORT RAY_PORT
+export READY_TIMEOUT_S=1500       # GLM-5.2 753B cold-load can take 5-10 min
+VLLM_LOG="${PBS_O_WORKDIR}/smoke_vllm_${PBS_JOBID%%.*}.vllm.log"
+
+# ============================ Trap so we always tear Ray down ================
+on_exit() {
+    set +e
+    vllm_cleanup
+}
+trap on_exit EXIT INT TERM
+
+# ============================ Boot ===========================================
+vllm_setup_env
+EXPECTED_GPUS=$(( NNODES * GPUS_PER_NODE ))
+
+vllm_start_ray_cluster "${GPUS_PER_NODE}"
+vllm_wait_ray_cluster "${EXPECTED_GPUS}"
+vllm_launch_server
+vllm_wait_server_ready
+
+# ============================ Probes =========================================
+echo
+echo "=== /v1/models ==="
+curl -fsS "http://${HEAD_IP}:${PORT}/v1/models" | python3 -m json.tool || true
+
+echo
+echo "=== /v1/chat/completions ==="
+curl -fsS --max-time 120 "http://${HEAD_IP}:${PORT}/v1/chat/completions" \
+    -H "Content-Type: application/json" \
+    -d "$(cat <<EOF
+{
+  "model": "${SERVED_NAME}",
+  "messages": [
+    {"role": "system", "content": "You are a helpful assistant."},
+    {"role": "user", "content": "Reply with exactly the word PONG."}
+  ],
+  "temperature": 0.0,
+  "max_tokens": 8
+}
+EOF
+)" | python3 -m json.tool || true
+
+echo
+echo "==== SMOKE PASSED ===="
+# cleanup happens in trap

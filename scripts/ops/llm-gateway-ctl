@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# llm-gateway-ctl — blue-green control for the gateway systemd instances (v0.3.22).
+#
+#   active     print the running instance: a | b | legacy | none
+#   handover   bring up the idle instance on the same port, verify, drain the old
+#              one. Exit 0 = new instance serving. Exit 1 = new instance failed
+#              to come up and was stopped; the old one is untouched and still
+#              serving (caller decides about rolling back files).
+#   recover    what the watchdog calls when /health is dead: restart whatever is
+#              active (or start @a if nothing is).
+#   status     one line per instance + listener count + which pid answers /health.
+#
+# Hand-over sequence (each step is observable):
+#   1. start llm-gateway@NEW  (Conflicts= keeps the legacy unit out)
+#   2. wait until the port has TWO listeners — the new process binds only after
+#      its lifespan startup (schema, PG writer, SSH master) succeeded, so "bound"
+#      means "booted". Unit entering failed state aborts here.
+#   3. probe /v1/models on the shared port (200|401) and try to observe the new
+#      instance's name on /health.process.instance (best-effort: the kernel
+#      splits connections between the two listeners).
+#   4. enable NEW, disable OLD, stop OLD with --no-block: OLD drains for up to
+#      TimeoutStopSec (330 s) while NEW already serves every new connection.
+set -euo pipefail
+# cron runs with PATH=/usr/local/bin:/usr/bin; ss(8) lives in /usr/sbin on EL8.
+export PATH="/usr/sbin:/sbin:${PATH}"
+_cfg_port() {
+    python3 - <<'PY' 2>/dev/null || echo 8443
+import os, tomllib
+with open(os.path.expanduser("~/.config/llm-gateway/config.toml"), "rb") as f:
+    print(tomllib.load(f).get("gateway", {}).get("bind_port", 8443))
+PY
+}
+PORT="${LLMGW_PORT:-$(_cfg_port)}"
+LEGACY="llm-gateway"
+ts() { date -Iseconds; }
+
+active() {
+    for i in a b; do
+        if systemctl --user is-active --quiet "llm-gateway@$i"; then echo "$i"; return; fi
+    done
+    if systemctl --user is-active --quiet "$LEGACY"; then echo legacy; return; fi
+    echo none
+}
+listeners() { ss -Hltn "sport = :${PORT}" 2>/dev/null | wc -l; }
+probe_ok() {
+    local code
+    code=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://127.0.0.1:${PORT}/v1/models" 2>/dev/null || echo 000)
+    case "$code" in 200|401) return 0 ;; esac
+    return 1
+}
+health_instance() {
+    curl -sk --max-time 5 "https://127.0.0.1:${PORT}/health" 2>/dev/null \
+      | python3 -c 'import sys,json; h=json.load(sys.stdin); p=h.get("process",{}); print(p.get("instance",""), p.get("pid",""))' 2>/dev/null || true
+}
+wait_probe() {   # up to 60 s for the port to answer
+    local i
+    for i in $(seq 1 12); do probe_ok && return 0; sleep 5; done
+    return 1
+}
+start_and_wait() {   # $1 = instance name; waits for $2 listeners (1 or 2)
+    local inst="$1" want="$2" i st
+    systemctl --user reset-failed "llm-gateway@${inst}" 2>/dev/null || true
+    systemctl --user start "llm-gateway@${inst}"
+    for i in $(seq 1 36); do      # 3 min: a cold start migrates the schema + opens SSH
+        if [ "$(listeners)" -ge "$want" ]; then return 0; fi
+        st=$(systemctl --user is-active "llm-gateway@${inst}" || true)
+        if [ "$st" = "failed" ]; then
+            echo "$(ts) llm-gateway@${inst} entered failed state"; return 1
+        fi
+        sleep 5
+    done
+    echo "$(ts) llm-gateway@${inst} did not bind :${PORT} within 180 s"
+    return 1
+}
+
+cmd_handover() {
+    local cur new
+    cur=$(active)
+    case "$cur" in
+        none)
+            echo "$(ts) nothing running — starting llm-gateway@a"
+            start_and_wait a 1 || { systemctl --user stop llm-gateway@a || true; return 1; }
+            wait_probe || { echo "$(ts) @a bound but does not answer"; return 1; }
+            systemctl --user enable llm-gateway@a >/dev/null 2>&1 || true
+            ;;
+        legacy)
+            # One-time migration: the legacy listener lacks SO_REUSEPORT, so this
+            # is the last plain restart. TimeoutStopSec=20 on the legacy unit.
+            echo "$(ts) legacy unit active — migrating to llm-gateway@a (this one is a restart)"
+            systemctl --user disable "$LEGACY" >/dev/null 2>&1 || true
+            systemctl --user stop "$LEGACY"
+            start_and_wait a 1 || { systemctl --user stop llm-gateway@a || true; systemctl --user start "$LEGACY"; return 1; }
+            wait_probe || { echo "$(ts) @a bound but does not answer"; return 1; }
+            systemctl --user enable llm-gateway@a >/dev/null 2>&1 || true
+            ;;
+        a|b)
+            new=b; [ "$cur" = b ] && new=a
+            if systemctl --user is-active --quiet "llm-gateway@${new}"; then
+                echo "$(ts) both instances active (a previous drain still running?) — stopping @${new} first"
+                systemctl --user stop "llm-gateway@${new}"
+            fi
+            echo "$(ts) hand-over ${cur} -> ${new}"
+            if ! start_and_wait "$new" 2; then
+                systemctl --user stop "llm-gateway@${new}" 2>/dev/null || true
+                echo "$(ts) hand-over ABORTED: @${new} failed; @${cur} still serving"
+                return 1
+            fi
+            wait_probe || { echo "$(ts) port stopped answering with both bound — aborting, stopping @${new}"; systemctl --user stop "llm-gateway@${new}"; return 1; }
+            local seen="" i
+            for i in $(seq 1 12); do
+                if health_instance | grep -q "^${new} "; then seen=1; break; fi
+                sleep 1
+            done
+            [ -n "$seen" ] && echo "$(ts) @${new} answered /health" || echo "$(ts) note: @${new} bound and port healthy, but only @${cur} answered the 12 probes"
+            systemctl --user enable "llm-gateway@${new}" >/dev/null 2>&1 || true
+            systemctl --user disable "llm-gateway@${cur}" >/dev/null 2>&1 || true
+            systemctl --user stop --no-block "llm-gateway@${cur}"
+            echo "$(ts) @${cur} draining (up to 330 s); @${new} is live"
+            ;;
+    esac
+    echo "$(ts) handover OK: active=$(active) listeners=$(listeners) health=$(health_instance)"
+}
+
+cmd_recover() {
+    local cur
+    cur=$(active)
+    case "$cur" in
+        none)   cmd_handover ;;
+        legacy) systemctl --user reset-failed "$LEGACY" 2>/dev/null || true; systemctl --user restart "$LEGACY" ;;
+        *)      systemctl --user reset-failed "llm-gateway@${cur}" 2>/dev/null || true
+                systemctl --user restart "llm-gateway@${cur}" ;;
+    esac
+}
+
+cmd_status() {
+    local i
+    for i in a b; do printf 'llm-gateway@%s: %s (%s)\n' "$i" "$(systemctl --user is-active "llm-gateway@$i" || true)" "$(systemctl --user is-enabled "llm-gateway@$i" 2>/dev/null || true)"; done
+    printf 'legacy %s: %s (%s)\n' "$LEGACY" "$(systemctl --user is-active "$LEGACY" || true)" "$(systemctl --user is-enabled "$LEGACY" 2>/dev/null || true)"
+    printf 'listeners on :%s: %s\n' "$PORT" "$(listeners)"
+    printf 'health answered by: %s\n' "$(health_instance)"
+}
+
+case "${1:-}" in
+    active)   active ;;
+    handover) cmd_handover ;;
+    recover)  cmd_recover ;;
+    status)   cmd_status ;;
+    *) echo "usage: $0 active|handover|recover|status" >&2; exit 2 ;;
+esac

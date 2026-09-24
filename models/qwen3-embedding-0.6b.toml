@@ -1,0 +1,41 @@
+# Qwen3-Embedding-0.6B — text embedding model for course-101 course group.
+# Co-hosted on course-101's 1× H200 alongside qwen3.6-35b-a3b-fp8 + gemma-3-12b + qwen3-4b.
+# VRAM: 1.2 GB weights + 0.3 GB KV + 1 GB framework = ~2.5 GB total.
+# SGLang serves /v1/embeddings natively with --is-embedding flag.
+
+[model]
+name           = "qwen3-embedding-0.6b"
+display_name   = "Qwen3 Embedding 0.6B"
+hf_repo        = "Qwen/Qwen3-Embedding-0.6B"
+parameters_b   = 0.6
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3-embedding-0.6b"
+model_type     = "embedding"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_v0515.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 4
+mem            = "20gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 8192
+trust_remote_code      = true
+custom_args            = "--is-embedding"
+gpu_memory_utilization = 0.15
+enable_metrics         = true
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "qwen3-embedding-0.6b"

@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# llmgw-canary-watch — guard a canary worker with llmgw-canary-probe; GATEWAY_HOST cron.
+#   usage: llmgw-canary-watch <canary-jobid> [--dry-run]
+# Runs the probe ON THE HEAD against the canary job. Two consecutive exit-2
+# results (a garbled-output signature) → qdel the canary: the gateway's reaper
+# drops it and traffic falls back to the remaining replica. Exit 3 (canary
+# gone, booting, unreachable) is logged only. Once rolled back the watch stops
+# acting (marker file). Own SSH connection (ControlPath=none): never reuse the
+# gateway's ControlMaster.
+# SOLE-WORKER REFUSAL (2026-09-14): before any qdel the watch asks the probe for
+# the number of OTHER ready workers serving the same model; with none (or the
+# model unknown) it logs REFUSED and does nothing. A guard left on a promoted
+# worker — then the only one — must never take the model down: 64591 came one
+# probe from that on 09-14 07:30. After promotion, switch the line to --dry-run.
+set -u
+JID=${1:?usage: llmgw-canary-watch <canary-jobid> [--dry-run]}
+DRY=${2:-}
+HEAD=${LLMGW_HEAD:-CLUSTER_USER@HEAD_NODE_IP}
+PROBE=${LLMGW_CANARY_PROBE:-/home/CLUSTER_USER/llm-gateway/staging/canary/llmgw-canary-probe}
+COUNT_PROBE=${LLMGW_CANARY_COUNT_PROBE:-/home/CLUSTER_USER/llm-gateway/staging/canary/llmgw-canary-probe}
+STATE_DIR=$HOME/.local/state/llmgw-canary; LOG=$HOME/.local/log/llmgw-canary.log
+mkdir -p "$STATE_DIR" "$(dirname "$LOG")"
+FAILS=$STATE_DIR/$JID.fails; ROLLED=$STATE_DIR/$JID.ROLLED_BACK
+[ -e "$ROLLED" ] && exit 0
+SSH="ssh -o BatchMode=yes -o ControlPath=none -o ConnectTimeout=20"
+# ssh returns the remote command's exit status (timeout → 124). Capture it BEFORE
+# trimming the output: PIPESTATUS does not survive a command substitution, so
+# `out=$(probe | tail -1); rc=${PIPESTATUS[0]}` always read tail's 0.
+out=$(timeout 1800 $SSH "$HEAD" "python3 $PROBE --jobid $JID" 2>&1); rc=$?
+out=$(printf '%s\n' "$out" | tail -1)
+echo "$(date -Is) jid=$JID rc=$rc $out" >> "$LOG"
+case "$rc" in
+  0) echo 0 > "$FAILS" ;;
+  2) n=$(( $(cat "$FAILS" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FAILS"
+     if [ "$n" -ge 2 ]; then
+       MODEL=$(printf '%s' "$out" | python3 -c 'import sys, json
+try:
+    print(json.loads(sys.stdin.read()).get("model") or "")
+except Exception:
+    print("")' 2>/dev/null)
+       OTHERS=0
+       if [ -n "$MODEL" ]; then
+         OTHERS=$(timeout 60 $SSH "$HEAD" "python3 $COUNT_PROBE --count-others --jobid $JID --model $MODEL" 2>/dev/null | tail -1)
+         case "$OTHERS" in ''|*[!0-9]*) OTHERS=0 ;; esac
+       fi
+       if [ "$OTHERS" -lt 1 ]; then
+         echo "$(date -Is) jid=$JID REFUSED: $n consecutive garbled probes but no other ready worker for model '${MODEL:-unknown}'; not killing the only one" >> "$LOG"
+       elif [ "$DRY" = "--dry-run" ]; then
+         echo "$(date -Is) jid=$JID DRY-RUN: would qdel after $n garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
+       else
+         $SSH "$HEAD" "bash -lc 'qdel $JID'" >> "$LOG" 2>&1
+         echo "$(date -Is) jid=$JID ROLLBACK: qdel after $n consecutive garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
+         touch "$ROLLED"
+       fi
+     fi ;;
+  *) : ;;
+esac

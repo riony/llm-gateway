@@ -1,0 +1,42 @@
+# LTX-2.3 (22B, Apache 2.0) — audio+video generation via ComfyUI.
+# https://huggingface.co/Lightricks/LTX-2.3 (fp8 repack: Lightricks/LTX-2.3-fp8)
+#
+# Native audio+video: generates H.264 MP4 with an AAC audio track in one pass.
+# dev-fp8 checkpoint (29.1 GB) + distilled-1.1 LoRA (2.7 GB) + gemma-3-12B
+# fp4_mixed encoder (8.8 GB). 25 fps, 97 frames ≈ 3.9 s clips.
+# Grassroots-verified 2026-09-21 on ComfyUI 0.37.0 (smoke: 768x512, 97f, 20s,
+# mp4 h264+aac confirmed by ffprobe).
+
+[model]
+name           = "ltx-2.3"
+display_name   = "LTX-2.3 (22B audio+video, Apache 2.0)"
+model_type     = "video_gen"
+hf_repo        = "Lightricks/LTX-2.3-fp8"
+parameters_b   = 22
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/ltx-2.3"
+default_resolution = "768x512"
+
+[backend]
+name           = "comfyui"
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "120gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "ltx-2.3"

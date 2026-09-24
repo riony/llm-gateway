@@ -1,0 +1,54 @@
+# Nemotron-3.5 Lightning 30B BF16 — NVIDIA MoE (NemotronHForCausalLM). Text-only.
+# Downloaded 2026-08-15 on dm1, 62G / 14 shards. Stated BF16 (H200-native, NOT
+# NVFP4=arch10 — keep BF16/FP8 precision to avoid the 5.5 tok/s slow path).
+# arch: model_type=nemotron_h, hidden 2688, 52 layers, 32q/2kv heads, 6 experts
+# active/tok, moe_intermediate 1856, max_position 262144.
+#
+# SIZING: 62G BF16 comfortably fits a single H200 141GB. 1 node, TP=1 maybe.
+#   Small MoE (6 experts active) -> single GPU is fine for serving + bench.
+#
+# BOOT RISK: NemotronHForCausalLM is a NEW arch — confirm the sglang build
+# implements it before production use.
+
+[model]
+name           = "nemotron-3.5-lightning-30b-bf16"
+display_name   = "Nemotron 3.5 Lightning 30B (BF16)"
+hf_repo        = "nvidia/Nemotron-3.5-Lightning-30B-BF16"
+parameters_b   = 30
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/nemotron-3.5-lightning-30b-bf16"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+# 2026-08-17: Day-0 Nemotron-H image (SGLANG dev1+gd59c1ddf7, transformers
+# 5.8.1). Replaces sglang_v0515.sif whose fused-moe _load_w13 crashed on
+# nemotron_h (5120/6400 dim defect). Verified nemotron_h.py present (1301 lines).
+container_home = "/SHARED_STORAGE/applications/containers/sglang_dev-nemotron3-5-lightning.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 32
+mem            = "250gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 65536
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+enable_metrics         = true
+
+reasoning_parser       = "nemotron_3"
+tool_call_parser       = "auto"
+
+custom_args = ""
+
+[gateway]
+idle_timeout_minutes   = 20
+served_model_name      = "nemotron-3.5-lightning-30b-bf16"

@@ -1,0 +1,27 @@
+{
+  "model": "gemma-4-31b",
+  "base_url": "https://<gateway-host>:8443",
+  "short": {
+    "n": 5,
+    "ttft_median_s": 0.06623830401804298,
+    "ttft_p95_s": 0.07073555802344345,
+    "total_median_s": 0.21690597999258898,
+    "decode_rate_median_tps": 64.32800448324373,
+    "completion_tokens_total": 46
+  },
+  "long": {
+    "n": 5,
+    "ttft_median_s": 0.20326172400382347,
+    "ttft_p95_s": 0.23373547798837535,
+    "total_median_s": 4.715419695014134,
+    "decode_rate_median_tps": 57.476407074966744,
+    "completion_tokens_total": 1352
+  },
+  "concurrent": {
+    "concurrency": 4,
+    "wall_total_s": 4.282193380990066,
+    "completion_tokens_total": 883,
+    "aggregate_rate_tps": 206.2027380453906,
+    "ttft_median_s": 0.2829814430006081
+  }
+}

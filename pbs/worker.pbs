@@ -1,0 +1,500 @@
+#!/bin/bash
+###############################################################################
+# worker.pbs — Generic on-demand inference worker
+#
+# A long-lived PBS job that boots a chosen backend (vLLM today; SGLang/TRT-LLM
+# later) for a chosen model TOML, registers its {node, port} into a shared
+# shared storage JSON file so the gateway can route to it, then idles until either:
+#   - the gateway reaps it via `qdel` after IDLE_TIMEOUT_MINUTES of no traffic
+#   - the self-idle backstop fires (in case the gateway is dead)
+#   - PBS walltime expires
+#
+# Submit (from the gateway via scripts/worker_submit.sh, which derives the
+# correct -l select/walltime from the TOML's [pbs] section):
+#   qsub -v MODEL_TOML=/path/to/glm-5.2.toml,REGISTRY_DIR=/path/to/workers,\
+#        LLM_GATEWAY_BACKEND_DIR=/path/to/_backends,IDLE_TIMEOUT_MINUTES=20 \
+#        -P PBS_PROJECT -q SCHEDULER_QUEUE \
+#        -l select=1:ncpus=96:ngpus=8:mpiprocs=1:mem=1000gb \
+#        -l walltime=04:00:00 \
+#        <gateway-checkout>/pbs/worker.pbs
+#
+# The #PBS lines below are safe defaults matching models/glm-5.2.toml (1-node
+# FP8) — the gateway/wrapper overrides them per model via the qsub flags above.
+# For BF16 multi-node, override `select=2:...mem=2000gb` and switch the model
+# TOML's pbs.nodes/mem accordingly.
+###############################################################################
+#PBS -N LLM_WORKER
+#PBS -P PBS_PROJECT
+#PBS -q SCHEDULER_QUEUE
+#PBS -l select=1:ncpus=96:ngpus=8:mpiprocs=1:mem=1000gb
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#PBS -v MODEL_TOML,REGISTRY_DIR,VLLM_SIF,IDLE_TIMEOUT_MINUTES,LLM_GATEWAY_BACKEND_DIR,LLM_GATEWAY_HOME,GPUS_PER_NODE,WORKER_GROUP,WALLTIME_SECONDS,LLMGW_REG_URL,LLMGW_REG_SECRET_FILE,LLMGW_PROBE
+
+set -euo pipefail
+cd "${PBS_O_WORKDIR:-${HOME}}"
+
+# ============================ Inputs =========================================
+MODEL_TOML="${MODEL_TOML:?MODEL_TOML must be set (path to model .toml)}"
+[ -f "${MODEL_TOML}" ] || { echo "ERROR: MODEL_TOML not found: ${MODEL_TOML}"; exit 1; }
+
+REGISTRY_DIR="${REGISTRY_DIR:-/SHARED_STORAGE/llm-gateway/workers}"
+mkdir -p "${REGISTRY_DIR}"
+REG_FILE="${REGISTRY_DIR}/${PBS_JOBID%%.*}.json"
+REG_TMP="${REG_FILE}.tmp"
+
+# ============================ TOML reader ====================================
+# Section-aware. Handles inline TOML comments and quoted strings.
+#   key   = "value"            -> value
+#   key   = "value"   # noise  -> value
+#   key   = 42                  -> 42
+#   key   = true                -> true
+toml_section_get() {
+    local section="$1" key="$2"
+    awk -v s="${section}" -v k="${key}" '
+        $0 ~ "^[[:space:]]*\\["s"\\]"     { in_s = 1; next }
+        $0 ~ "^[[:space:]]*\\[[a-zA-Z]"   { in_s = 0 }
+        in_s && $1 ~ "^[[:space:]]*"k"[[:space:]]*$" {
+            line = $0
+            sub(/^[^=]*=[[:space:]]*/, "", line)
+            if (line ~ /^"/) {
+                sub(/^"/, "", line)
+                sub(/".*$/, "", line)
+            } else {
+                sub(/#.*$/, "", line)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+            }
+            print line
+            exit
+        }
+    ' "${MODEL_TOML}"
+}
+
+# ============================ Parse + validate ===============================
+MODEL_NAME=$(toml_section_get model name)
+SERVED_NAME=$(toml_section_get gateway served_model_name)
+[ -n "${SERVED_NAME}" ] || SERVED_NAME="${MODEL_NAME}"
+
+# Walltime from [pbs].walltime "HH:MM:SS" → seconds. Written into the
+# registry JSON so the gateway's pre-walltime replacement loop knows when
+# this worker is going to die without having to re-read the TOML.
+# worker_submit passes WALLTIME_SECONDS (the job's REAL walltime, including
+# any group override). Fall back to the TOML for hand-qsub'd jobs.
+if ! [[ "${WALLTIME_SECONDS:-}" =~ ^[0-9]+$ ]] || [ "${WALLTIME_SECONDS:-0}" -le 0 ]; then
+    WALLTIME_STR=$(toml_section_get pbs walltime)
+    if [[ "${WALLTIME_STR}" =~ ^([0-9]+):([0-9]+):([0-9]+)$ ]]; then
+        WALLTIME_SECONDS=$(( 10#${BASH_REMATCH[1]}*3600 + 10#${BASH_REMATCH[2]}*60 + 10#${BASH_REMATCH[3]} ))
+    else
+        WALLTIME_SECONDS=0
+    fi
+fi
+HF_REPO=$(toml_section_get model hf_repo)
+WEIGHTS_DIR=$(toml_section_get model weights_dir)
+BACKEND=$(toml_section_get backend name)
+MODEL_TYPE=$(toml_section_get model model_type)
+export MODEL_TYPE
+CONTAINER=$(toml_section_get backend container)
+CONTAINER_HOME=$(toml_section_get backend container_home)
+TP=$(toml_section_get backend_args tensor_parallel_size)
+PP=$(toml_section_get backend_args pipeline_parallel_size)
+MAX_LEN=$(toml_section_get backend_args max_model_len)
+GPU_MEM_UTIL=$(toml_section_get backend_args gpu_memory_utilization)
+TOOL_CALL_PARSER=$(toml_section_get backend_args tool_call_parser)
+REASONING_PARSER=$(toml_section_get backend_args reasoning_parser)
+ENABLE_AUTO_TOOL_CHOICE=$(toml_section_get backend_args enable_auto_tool_choice)
+
+# Reasoning + sampling defaults (vLLM 0.23 --default-chat-template-kwargs +
+# --override-generation-config). All four are optional — the launcher only
+# emits flags for the keys that are present.
+ENABLE_THINKING_DEFAULT=$(toml_section_get backend_args enable_thinking_default)
+REASONING_EFFORT_DEFAULT=$(toml_section_get backend_args reasoning_effort_default)
+TEMPERATURE_DEFAULT=$(toml_section_get backend_args temperature_default)
+TOP_P_DEFAULT=$(toml_section_get backend_args top_p_default)
+
+# SGLang hierarchical KV cache (CPU tier offload of cold pages). Optional.
+ENABLE_HICACHE=$(toml_section_get backend_args enable_hicache)
+HICACHE_RATIO=$(toml_section_get backend_args hicache_ratio)
+HICACHE_IO_BACKEND=$(toml_section_get backend_args hicache_io_backend)
+
+# SGLang KV cache dtype + attention backend overrides. Optional.
+# kv_cache_dtype: auto | bfloat16 | fp8_e4m3 | fp8_e5m2 (Hopper supports may
+#   be added; auto picks based on backend). FP8 KV ≈ halves per-token size.
+# attention_backend: auto | dsa | flashmla | fa3 | triton | flashinfer
+#   DSA is the sparse path for glm_moe_dsa; flashmla is non-sparse.
+KV_CACHE_DTYPE=$(toml_section_get backend_args kv_cache_dtype)
+ATTENTION_BACKEND=$(toml_section_get backend_args attention_backend)
+
+# vLLM-only throughput + 1M-context experiment flags. Optional.
+# enable_prefix_caching, enable_chunked_prefill: vLLM throughput levers.
+# max_num_seqs: cap on concurrent in-flight requests on the scheduler.
+# enable_kv_offload + kv_offload_size_gb: LMCacheConnectorV1 CPU KV spill.
+ENABLE_PREFIX_CACHING=$(toml_section_get backend_args enable_prefix_caching)
+ENABLE_CHUNKED_PREFILL=$(toml_section_get backend_args enable_chunked_prefill)
+MAX_NUM_SEQS=$(toml_section_get backend_args max_num_seqs)
+MAX_RUNNING_REQUESTS=$(toml_section_get backend_args max_running_requests)
+ENABLE_KV_OFFLOAD=$(toml_section_get backend_args enable_kv_offload)
+KV_OFFLOAD_SIZE_GB=$(toml_section_get backend_args kv_offload_size_gb)
+
+# Prometheus /metrics endpoint. SGLang ships it off by default; vLLM ships it
+# on. When true here the launcher passes --enable-metrics (SGLang) and the
+# idle backstop has live counters to attribute activity.
+ENABLE_METRICS=$(toml_section_get backend_args enable_metrics)
+ENABLE_MULTIMODAL=$(toml_section_get backend_args enable_multimodal)
+CUSTOM_ARGS=$(toml_section_get backend_args custom_args)
+# sglang_env: arbitrary VAR=VAL pairs (space-separated) exported into the sglang
+# container via APPTAINERENV_ (needed because --cleanenv strips host env).
+# Read as a TOML array for clean quoting: sglang_env = ["FOO=1", "BAR=2"].
+SGLANG_ENV_RAW=$(toml_section_get backend_args sglang_env)
+if [ -n "${SGLANG_ENV_RAW}" ]; then
+    # toml_section_get returns a string; strip [] and quotes, then export each pair
+    SGLANG_ENV_RAW="${SGLANG_ENV_RAW#[}"
+    SGLANG_ENV_RAW="${SGLANG_ENV_RAW%]}"
+    while IFS= read -r pair; do
+        pair="$(echo "${pair}" | sed -e 's/^ *//' -e 's/ *$//' -e 's/^"//' -e 's/"$//')"
+        [ -n "${pair}" ] || continue
+        export "${pair}"
+    done <<< "$(echo "${SGLANG_ENV_RAW}" | tr ',' '\n')"
+fi
+IDLE_TIMEOUT_MINUTES="${IDLE_TIMEOUT_MINUTES:-$(toml_section_get gateway idle_timeout_minutes)}"
+IDLE_TIMEOUT_MINUTES="${IDLE_TIMEOUT_MINUTES:-20}"
+
+# Strict validation — every field below either ends up in a remote shell
+# (pbs_tmrsh), in an apptainer arg, or in the JSON registry file.
+_validate() {
+    local name="$1" value="$2" pattern="$3"
+    if [ -z "${value}" ]; then
+        echo "ERROR: TOML ${name} is empty"; exit 1
+    fi
+    if ! [[ "${value}" =~ ${pattern} ]]; then
+        echo "ERROR: TOML ${name}='${value}' fails validation ${pattern}"; exit 1
+    fi
+}
+_validate "model.name"               "${MODEL_NAME}"  '^[A-Za-z0-9._-]+$'
+_validate "gateway.served_model_name" "${SERVED_NAME}" '^[A-Za-z0-9._-]+$'
+_validate "model.weights_dir"        "${WEIGHTS_DIR}" '^/[A-Za-z0-9._/-]+$'
+_validate "backend.name"             "${BACKEND}"     '^(vllm|sglang|trtllm|comfyui|hunyuanimage|vllm_omni|meralion_asr)$'
+_validate "backend_args.TP"          "${TP}"          '^[0-9]+$'
+_validate "backend_args.PP"          "${PP}"          '^[0-9]+$'
+_validate "backend_args.max_len"     "${MAX_LEN}"     '^[0-9]+$'
+_validate "backend_args.gpu_mem"     "${GPU_MEM_UTIL}" '^[0-9.]+$'
+_validate "gateway.idle_timeout"     "${IDLE_TIMEOUT_MINUTES}" '^[0-9]+$'
+# Tool/reasoning parsers are optional; only validate if present
+[ -n "${TOOL_CALL_PARSER}" ] && _validate "backend_args.tool_call_parser" "${TOOL_CALL_PARSER}" '^[A-Za-z0-9_-]+$'
+[ -n "${REASONING_PARSER}" ] && _validate "backend_args.reasoning_parser" "${REASONING_PARSER}" '^[A-Za-z0-9_-]+$'
+[ -n "${ENABLE_AUTO_TOOL_CHOICE}" ] && _validate "backend_args.enable_auto_tool_choice" "${ENABLE_AUTO_TOOL_CHOICE}" '^(true|false)$'
+[ -n "${ENABLE_THINKING_DEFAULT}" ] && _validate "backend_args.enable_thinking_default" "${ENABLE_THINKING_DEFAULT}" '^(true|false)$'
+[ -n "${REASONING_EFFORT_DEFAULT}" ] && _validate "backend_args.reasoning_effort_default" "${REASONING_EFFORT_DEFAULT}" '^(low|medium|high|max)$'
+[ -n "${TEMPERATURE_DEFAULT}" ] && _validate "backend_args.temperature_default" "${TEMPERATURE_DEFAULT}" '^[0-9]+(\.[0-9]+)?$'
+[ -n "${TOP_P_DEFAULT}" ] && _validate "backend_args.top_p_default" "${TOP_P_DEFAULT}" '^[0-9]+(\.[0-9]+)?$'
+[ -n "${ENABLE_HICACHE}" ] && _validate "backend_args.enable_hicache" "${ENABLE_HICACHE}" '^(true|false)$'
+[ -n "${HICACHE_RATIO}" ] && _validate "backend_args.hicache_ratio" "${HICACHE_RATIO}" '^[0-9]+(\.[0-9]+)?$'
+[ -n "${HICACHE_IO_BACKEND}" ] && _validate "backend_args.hicache_io_backend" "${HICACHE_IO_BACKEND}" '^(kernel|direct)$'
+[ -n "${KV_CACHE_DTYPE}" ] && _validate "backend_args.kv_cache_dtype" "${KV_CACHE_DTYPE}" '^(auto|bfloat16|fp8|fp8_e4m3|fp8_e5m2)$'
+[ -n "${ATTENTION_BACKEND}" ] && _validate "backend_args.attention_backend" "${ATTENTION_BACKEND}" '^(auto|dsa|flashmla|fa3|triton|flashinfer)$'
+[ -n "${ENABLE_PREFIX_CACHING}" ] && _validate "backend_args.enable_prefix_caching" "${ENABLE_PREFIX_CACHING}" '^(true|false)$'
+[ -n "${ENABLE_CHUNKED_PREFILL}" ] && _validate "backend_args.enable_chunked_prefill" "${ENABLE_CHUNKED_PREFILL}" '^(true|false)$'
+[ -n "${MAX_NUM_SEQS}" ] && _validate "backend_args.max_num_seqs" "${MAX_NUM_SEQS}" '^[0-9]+$'
+[ -n "${MAX_RUNNING_REQUESTS}" ] && _validate "backend_args.max_running_requests" "${MAX_RUNNING_REQUESTS}" '^[0-9]+$'
+[ -n "${ENABLE_KV_OFFLOAD}" ] && _validate "backend_args.enable_kv_offload" "${ENABLE_KV_OFFLOAD}" '^(true|false)$'
+[ -n "${KV_OFFLOAD_SIZE_GB}" ] && _validate "backend_args.kv_offload_size_gb" "${KV_OFFLOAD_SIZE_GB}" '^[0-9]+$'
+[ -n "${ENABLE_METRICS}" ] && _validate "backend_args.enable_metrics" "${ENABLE_METRICS}" '^(true|false)$'
+
+# Resolve container path
+if [ -z "${VLLM_SIF:-}" ]; then
+    if [ -n "${CONTAINER}" ] && [ -f "${CONTAINER}" ]; then
+        VLLM_SIF="${CONTAINER}"
+    elif [ -n "${CONTAINER_HOME}" ] && [ -f "${CONTAINER_HOME}" ]; then
+        VLLM_SIF="${CONTAINER_HOME}"
+    else
+        echo "ERROR: container not found at ${CONTAINER} or ${CONTAINER_HOME}"; exit 1
+    fi
+fi
+_validate "VLLM_SIF" "${VLLM_SIF}" '^/[A-Za-z0-9._/-]+$'
+
+# ============================ HF Token ======================================
+# Load HuggingFace token for downloading gated models (e.g. Flux.1, SD3.5).
+# Priority: per-group token file > gateway-wide default > none.
+HF_TOKEN=""
+# Per-group token file (passed via -v HF_TOKEN_FILE=...)
+if [ -n "${HF_TOKEN_FILE:-}" ] && [ -f "${HF_TOKEN_FILE}" ]; then
+    HF_TOKEN="$(cat "${HF_TOKEN_FILE}" | tr -d '[:space:]')"
+    echo "[worker.pbs] using per-group HF token from ${HF_TOKEN_FILE}"
+fi
+# Fall back to gateway-wide default
+if [ -z "${HF_TOKEN}" ] && [ -f "${LLM_GATEWAY_HOME}/secrets/hf_token" ]; then
+    HF_TOKEN="$(cat "${LLM_GATEWAY_HOME}/secrets/hf_token" | tr -d '[:space:]')"
+    echo "[worker.pbs] using gateway-wide HF token"
+fi
+if [ -n "${HF_TOKEN}" ]; then
+    export HF_TOKEN
+    echo "[worker.pbs] HF_TOKEN set (${#HF_TOKEN} chars)"
+else
+    echo "[worker.pbs] no HF token configured (gated models will fail to download)"
+fi
+
+PORT="$((RANDOM % 10000 + 30000))"
+# GPUS_PER_NODE comes from worker_submit.sh via -v (8 for single-node,
+# 4 for the 2x4 split shape). Default 8 for direct qsub invocations.
+GPUS_PER_NODE="${GPUS_PER_NODE:-8}"
+_validate "GPUS_PER_NODE" "${GPUS_PER_NODE}" '^[0-9]+$'
+RAY_PORT=6379
+
+# ============================ Banner =========================================
+cat <<HDR
+=========================================================
+JOBID                 : ${PBS_JOBID}
+MODEL                 : ${MODEL_NAME} (HF: ${HF_REPO})
+SERVED_NAME           : ${SERVED_NAME}
+BACKEND               : ${BACKEND}
+CONTAINER             : ${VLLM_SIF}
+WEIGHTS               : ${WEIGHTS_DIR}
+TP × PP               : ${TP} × ${PP}
+MAX_LEN               : ${MAX_LEN}
+PORT                  : ${PORT}
+IDLE_TIMEOUT_MINUTES  : ${IDLE_TIMEOUT_MINUTES}
+REG_FILE              : ${REG_FILE}
+=========================================================
+HDR
+
+# ============================ Pre-flight =====================================
+[ -d "${WEIGHTS_DIR}" ] || { echo "ERROR: weights dir not found: ${WEIGHTS_DIR}"; exit 1; }
+if ! find "${WEIGHTS_DIR}" -name '*.safetensors' -print -quit | grep -q .; then
+    echo "ERROR: no *.safetensors under ${WEIGHTS_DIR}"; exit 1
+fi
+
+# ============================ Backend library ================================
+# Discovery order: explicit BACKEND_DIR, then $LLM_GATEWAY_HOME/pbs/_backends,
+# then PBS_O_WORKDIR variants, then known install paths.
+_find_backend_dir() {
+    local p
+    for p in "${LLM_GATEWAY_BACKEND_DIR:-}" \
+             "${LLM_GATEWAY_HOME:-}/pbs/_backends" \
+             "${PBS_O_WORKDIR:-}/_backends" \
+             "${PBS_O_WORKDIR:-}/pbs/_backends" \
+             "/home/${USER}/CHECKOUT_ROOT/llm-gateway/pbs/_backends" \
+             "/home/${USER}/llm-gateway/pbs/_backends" \
+             "/usr/local/llm-gateway/pbs/_backends"; do
+        [ -n "${p}" ] && [ -f "${p}/${BACKEND}.sh" ] && { echo "${p}"; return 0; }
+    done
+    return 1
+}
+BACKEND_DIR="$(_find_backend_dir || true)"
+[ -n "${BACKEND_DIR}" ] || { echo "ERROR: cannot find _backends/${BACKEND}.sh"; exit 1; }
+# Resolve to absolute, then assert the backend script lives inside it.
+BACKEND_DIR="$(cd "${BACKEND_DIR}" && pwd)"
+BACKEND_FILE="${BACKEND_DIR}/${BACKEND}.sh"
+# Defense-in-depth: ensure no path-traversal escaped from BACKEND_DIR.
+case "$(cd "$(dirname "${BACKEND_FILE}")" && pwd)/" in
+    "${BACKEND_DIR}/") ;;
+    *) echo "ERROR: backend file outside BACKEND_DIR"; exit 1 ;;
+esac
+echo "Backend lib: ${BACKEND_FILE}"
+# shellcheck disable=SC1090
+source "${BACKEND_FILE}"
+
+export VLLM_SIF WEIGHTS_DIR SERVED_NAME TP PP MAX_LEN GPU_MEM_UTIL PORT RAY_PORT
+export TOOL_CALL_PARSER REASONING_PARSER ENABLE_AUTO_TOOL_CHOICE
+export ENABLE_THINKING_DEFAULT REASONING_EFFORT_DEFAULT TEMPERATURE_DEFAULT TOP_P_DEFAULT
+export ENABLE_HICACHE HICACHE_RATIO HICACHE_IO_BACKEND
+export KV_CACHE_DTYPE ATTENTION_BACKEND
+export ENABLE_PREFIX_CACHING ENABLE_CHUNKED_PREFILL MAX_NUM_SEQS MAX_RUNNING_REQUESTS
+export ENABLE_KV_OFFLOAD KV_OFFLOAD_SIZE_GB
+export ENABLE_METRICS ENABLE_MULTIMODAL CUSTOM_ARGS
+# Re-export sglang_env vars parsed above (names may not be known statically).
+# They reach the container via the APPTAINERENV_ prefix mechanism: for each
+# exported VAR, apptainer maps host $VAR -> container $VAR under --cleanenv ONLY
+# if APPTAINERENV_VAR exists. Generate those here.
+if [ -n "${SGLANG_ENV_RAW:-}" ]; then
+    while IFS= read -r pair; do
+        pair="$(echo "${pair}" | sed -e 's/^ *//' -e 's/ *$//' -e 's/^"//' -e 's/"$//')"
+        [ -n "${pair}" ] || continue
+        var="${pair%%=*}"
+        [ -n "${var}" ] || continue
+        eval "export APPTAINERENV_${var}=\${${var}}"
+    done <<< "$(echo "${SGLANG_ENV_RAW}" | tr ',' '\n')"
+fi
+export READY_TIMEOUT_S=1800       # 30 min boot ceiling for safety
+VLLM_LOG="${LLM_GATEWAY_HOME}/logs/workers/worker_${PBS_JOBID%%.*}.vllm.log"
+mkdir -p "$(dirname "${VLLM_LOG}")"
+
+# ============================ Registry (JSON via python3) ====================
+# We build JSON with python3's json module — emits proper escaping for any
+# string field (matters for HF_REPO, MODEL_NAME, etc. which flow through
+# the TOML reader unchanged).
+# PROBE MODE (v0.3.39): LLMGW_PROBE=1 makes this job invisible to the gateway — no registry
+# JSON, no self-registration — so a hand-run test of worker.pbs can never take live traffic
+# under a production served name (WTRACE did on 2026-09-13; docs/incidents/2026-09-13-*).
+write_registry() {
+    local state="$1" last_activity="${2:-null}"
+    if [ "${LLMGW_PROBE:-0}" = "1" ]; then
+        echo "[worker.pbs] PROBE MODE: not writing registry (state=${state})"
+        return 0
+    fi
+    local host="${HEAD_IP:-pending}"
+    HEAD_IP_FOR_JSON="${host}" \
+    STATE_FOR_JSON="${state}" \
+    LAST_ACTIVITY_FOR_JSON="${last_activity}" \
+    REG_FILE_BASENAME="${REG_FILE##*/}" \
+    python3 - <<'PY' > "${REG_TMP}"
+import json, os, sys
+d = {
+    "jobid":                os.environ.get("PBS_JOBID", ""),
+    "model":                os.environ.get("MODEL_NAME", ""),
+    "served_model_name":    os.environ.get("SERVED_NAME", ""),
+    "host":                 os.environ.get("HEAD_IP_FOR_JSON", ""),
+    "port":                 int(os.environ.get("PORT", "0") or 0),
+    "state":                os.environ.get("STATE_FOR_JSON", ""),
+    "started_at":           os.environ.get("STARTED_AT", ""),
+    "idle_timeout_minutes": int(os.environ.get("IDLE_TIMEOUT_MINUTES", "20") or 20),
+    "walltime_seconds":     int(os.environ.get("WALLTIME_SECONDS", "0") or 0),
+    "group":                os.environ.get("WORKER_GROUP", "gateway-admin"),
+    "reg_file":             os.environ.get("REG_FILE_BASENAME", ""),
+}
+la = os.environ.get("LAST_ACTIVITY_FOR_JSON", "null")
+d["last_activity"] = None if la in ("null", "") else int(la)
+json.dump(d, sys.stdout, indent=2)
+sys.stdout.write("\n")
+PY
+    mv -f "${REG_TMP}" "${REG_FILE}"
+    self_register
+}
+
+# Phase 2 (2026-09-07): ALSO push the record to the gateway, which stores it in
+# Postgres (source=self). shared storage stays authoritative until registry_mode=enforce.
+# Non-fatal by design; --no-alpn is REQUIRED on the compute-node -> gateway path
+# (a middlebox resets any ClientHello carrying ALPN — GOTCHAS #36). The secret is
+# read from a 0600 file in the NFS home, never from the PBS environment.
+self_register() {
+    [ -n "${LLMGW_REG_URL:-}" ] && [ -r "${LLMGW_REG_SECRET_FILE:-/nonexistent}" ] || return 0
+    curl --no-alpn -sS -m 5 -o /dev/null -X POST \
+        -H "Authorization: Bearer $(cat "${LLMGW_REG_SECRET_FILE}")" \
+        -H "Content-Type: application/json" --data-binary @"${REG_FILE}" \
+        "${LLMGW_REG_URL}" 2>>"${VLLM_LOG:-/dev/null}" || true
+}
+remove_registry() { [ "${LLMGW_PROBE:-0}" = "1" ] || rm -f "${REG_FILE}"; }
+export MODEL_NAME SERVED_NAME PORT IDLE_TIMEOUT_MINUTES WALLTIME_SECONDS WORKER_GROUP
+
+# ============================ Trap (single-shot, fires once) =================
+STARTED_AT="$(date -Iseconds)"
+export STARTED_AT
+BOOT_OK=0
+on_exit() {
+    [ "${_EXITING:-0}" = "1" ] && return || true
+    _EXITING=1
+    trap - EXIT INT TERM
+    set +e
+    local final_state="stopped"
+    [ "${BOOT_OK}" = "0" ] && final_state="failed"
+    write_registry "${final_state}"
+    vllm_cleanup
+    sleep 2
+    remove_registry
+}
+trap on_exit EXIT INT TERM
+
+# ============================ Boot ===========================================
+write_registry "pending"
+vllm_setup_env
+EXPECTED_GPUS=$(( NNODES * GPUS_PER_NODE ))
+
+vllm_start_ray_cluster "${GPUS_PER_NODE}"
+vllm_wait_ray_cluster "${EXPECTED_GPUS}"
+vllm_launch_server
+vllm_wait_server_ready
+BOOT_OK=1
+
+write_registry "ready" "$(date +%s)"
+echo
+echo "==== worker ${PBS_JOBID} READY at ${HEAD_IP}:${PORT} ===="
+echo
+
+# ============================ Idle-loop backstop =============================
+# Activity signal: (running + waiting > 0) OR (generation_tokens_total ticked).
+# Either resets the idle clock. Plain request_success_total ticks only on
+# COMPLETION — so long streaming generations would be misclassified as idle.
+#
+# Metric names depend on backend:
+#   vllm   : vllm:num_requests_running, vllm:num_requests_waiting,
+#            vllm:generation_tokens_total
+#   sglang : sglang:num_running_reqs,   sglang:num_queue_reqs,
+#            sglang:generation_tokens_total
+# Requires the backend to expose /metrics (vLLM: on by default; SGLang: needs
+# --enable-metrics, driven by backend_args.enable_metrics in the model TOML).
+# If /metrics is unreachable the loop holds last_active_at — i.e. fails OPEN
+# (worker idles out on the clock from boot) rather than tearing down mid-stream.
+case "${BACKEND}" in
+    sglang)  M_RUN="sglang:num_running_reqs"; M_WAIT="sglang:num_queue_reqs"; M_GEN="sglang:generation_tokens_total" ;;
+    comfyui) M_RUN="comfyui:queue"; M_WAIT="comfyui:queue"; M_GEN="comfyui:jobs_done" ;;
+    *)       M_RUN="vllm:num_requests_running"; M_WAIT="vllm:num_requests_waiting"; M_GEN="vllm:generation_tokens_total" ;;
+esac
+IDLE_TIMEOUT_S=$(( IDLE_TIMEOUT_MINUTES * 60 ))
+last_active_at=$(date +%s)
+last_gen_tokens=-1
+
+# Capture exit codes from curl so a 5-sec timeout doesn't kill the worker.
+scrape_metrics() {
+    local out
+    # ComfyUI doesn't expose /metrics — use its /queue endpoint instead.
+    if [ "${BACKEND}" = "comfyui" ]; then
+        out="$(curl -fsS --max-time 5 "http://${HEAD_IP}:${PORT}/queue" 2>/dev/null || true)"
+        [ -z "${out}" ] && return 1
+        # Synthesize pseudo-metrics from ComfyUI queue status.
+        local running waiting
+        running=$(printf '%s' "${out}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d.get('queue_running',[])))" 2>/dev/null || echo 0)
+        waiting=$(printf '%s' "${out}" | python3 -c "import sys,json; d=json.load(sys.stdin); print(len(d.get('queue_pending',[])))" 2>/dev/null || echo 0)
+        printf 'comfyui:queue{type="running"} %s\ncomfyui:queue{type="pending"} %s\ncomfyui:jobs_done 0\n' "${running}" "${waiting}"
+        return 0
+    fi
+    # A backend may point the scrape elsewhere (meralion_asr: the sidecar has no /metrics,
+    # so it exports METRICS_URL = its internal vLLM). Default: the server itself.
+    out="$(curl -fsS --max-time 5 "${METRICS_URL:-http://${HEAD_IP}:${PORT}/metrics}" 2>/dev/null || true)"
+    [ -z "${out}" ] && return 1
+    printf '%s\n' "${out}"
+}
+
+# Sum all labelled variants of a Prometheus counter/gauge.
+metric_sum() {
+    local name="$1" body="$2"
+    awk -v n="${name}" '
+        $0 ~ "^"n"[ {]" { total += $NF + 0 }
+        END { printf("%d\n", total) }
+    ' <<< "${body}" 2>/dev/null || echo 0
+}
+
+# For comfyui, VLLM_PID is aliased to COMFYUI_PID (set in comfyui_launch_server).
+VLLM_PID="${VLLM_PID:-${COMFYUI_PID:-}}"
+while kill -0 "${VLLM_PID}" 2>/dev/null; do
+    sleep 30
+    now=$(date +%s)
+
+    body="$(scrape_metrics)" || { echo "[idle] /metrics unreachable — keeping last_active_at"; continue; }
+
+    running=$(metric_sum "${M_RUN}"  "${body}")
+    waiting=$(metric_sum "${M_WAIT}" "${body}")
+    gen_tok=$(metric_sum "${M_GEN}"  "${body}")
+
+    busy=0
+    if [ "${running:-0}" -gt 0 ] 2>/dev/null || [ "${waiting:-0}" -gt 0 ] 2>/dev/null; then
+        busy=1
+    fi
+    ticked=0
+    if [ "${gen_tok}" != "${last_gen_tokens}" ] && [ "${gen_tok:-0}" -gt 0 ] 2>/dev/null; then
+        ticked=1
+        last_gen_tokens="${gen_tok}"
+    fi
+
+    if [ "${busy}" = "1" ] || [ "${ticked}" = "1" ]; then
+        last_active_at="${now}"
+        write_registry "ready" "${now}" 2>/dev/null || true
+    fi
+
+    idle_for=$(( now - last_active_at ))
+    # IDLE_TIMEOUT_MINUTES=0 -> perpetual: never exit on idle.
+    if [ "${IDLE_TIMEOUT_S}" -gt 0 ] && [ "${idle_for}" -ge "${IDLE_TIMEOUT_S}" ]; then
+        echo "==== self-idle backstop: ${idle_for}s idle ≥ ${IDLE_TIMEOUT_S}s; exiting ===="
+        break
+    fi
+done
+
+echo "==== worker ${PBS_JOBID} stopping ===="
+# cleanup in trap

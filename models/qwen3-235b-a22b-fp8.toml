@@ -1,0 +1,61 @@
+# Qwen3-235B-A22B Instruct-2507 FP8 — MoE, 235B total / 22B active.
+# 128 experts (8 active), 94 layers, hidden 4096, 64 Q / 4 KV heads (GQA),
+# vocab 151936, native context 256K (max_position_embeddings 262144).
+# Official Qwen FP8 (block-wise e4m3, weight_block_size [128,128],
+# activation_scheme dynamic). 236 GB vs 470 GB BF16. Apache 2.0.
+# Single-node H200, TP=4 (official SGLang FP8 config): ~59 GB/GPU weights + KV headroom.
+#
+# SERVING CONFIG = first-pass (2026-08-24), to be validated at boot test.
+# The FP8 is block-quantized (weight_block_size 128) — SGLang auto-detects from
+# config.json's quantization_config; verify kernels select the block-FP8 path.
+
+[model]
+name           = "qwen3-235b-a22b-fp8"
+display_name   = "Qwen3 235B-A22B Instruct-2507 FP8 (MoE)"
+hf_repo        = "Qwen/Qwen3-235B-A22B-Instruct-2507-FP8"
+parameters_b   = 235
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3-235b-a22b-instruct-2507-fp8"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.18"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_v0518.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 4
+ncpus          = 48
+mem            = "800gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 4
+pipeline_parallel_size = 1
+max_model_len          = 262144
+kv_cache_dtype         = "fp8_e4m3"
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+chunked_prefill_size   = 8192
+enable_metrics         = true
+
+# Qwen3-235B-A22B-Instruct-2507 is NON-thinking only (official card: "supports
+# only non-thinking mode", emits no  blocks, enable_thinking not required).
+# The official SGLang launch command has NO --reasoning-parser. Adding
+# reasoning_parser=qwen3 (copied from the PRE-2507 qwen3-30b-a3b sibling, which
+# uses the enable_thinking mechanism) routes all output into reasoning_content
+# and leaves content="" — zeroing every benchmark. Drop it for this model.
+# tool_call_parser=auto: raw-text tool calls (matches qwen3-30b-a3b sibling).
+tool_call_parser       = "auto"
+
+# Non-thinking: drop reasoning_effort from benchmark gen kwargs — it is a
+# thinking-model param and Instruct-2507 ignores it. 16384 is ample for
+# non-thinking outputs (kimi/pro's 32768 was for long reasoning trails).
+benchmark_gen_kwargs  = "until=[],max_gen_toks=16384"
+
+[gateway]
+idle_timeout_minutes   = 60
+served_model_name      = "qwen3-235b-a22b-fp8"

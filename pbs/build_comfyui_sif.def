@@ -1,0 +1,13 @@
+Bootstrap: docker
+From: pytorch/pytorch:2.5.1-cuda12.4-cudnn9-devel
+
+%environment
+    export COMFYUI_HOME=/opt/ComfyUI
+
+%runscript
+    echo "Use comfyui.sh launcher with bootstrap script"
+
+%labels
+    Author llm-gateway
+    Version 0.7
+    Description PyTorch+CUDA base for ComfyUI — Python pre-installed, no %post needed

@@ -1,0 +1,101 @@
+# LLM gateway — example config
+# Copy to `config.toml` (or set LLM_GATEWAY_CONFIG=...) and edit as needed.
+
+[gateway]
+# Bind to the Tailscale interface only. Use `tailscale ip -4` to find it.
+# 0.0.0.0 listens on all interfaces (not recommended unless behind a firewall).
+bind_host = "127.0.0.1"
+bind_port = 8080
+
+# Set true on a SECONDARY in active/passive HA. The secondary then only routes
+# to workers the primary already booted; it refuses to `qsub` new ones so the
+# two never race. Failover = flip to false on the secondary after the primary
+# is confirmed dead.
+passive = false
+
+# How long to wait for a worker to boot before giving up
+cold_start_max_seconds = 1500
+
+# How fresh to keep the cached registry view (cluster ssh round-trip)
+registry_cache_seconds = 5
+
+# Cadence of SSE keepalive comments during cold start
+keepalive_interval_seconds = 5
+
+# Per-upstream-request httpx timeout (a long generation may need this high)
+upstream_request_timeout = 600
+
+# Random local port pool for dynamic -L forwards (one per worker)
+forward_port_low = 39000
+forward_port_high = 39999
+
+[cluster]
+user = "CLUSTER_USER"
+host = "HEAD_NODE_IP"           # the GPU cluster head (HEAD_NODE); IP is canonical
+ssh_port = 22
+llm_gateway_home = "/home/CLUSTER_USER/llm-gateway"
+registry_dir     = "/home/CLUSTER_USER/llm-gateway/state/workers"
+
+# ssh ControlMaster socket + persist window
+ssh_master_path = "/tmp/llm-gateway-master.sock"
+# "yes" = never expire (gateway owns it; ssh.ensure_alive() self-heals if it
+# drops). Use "30m"/"1h" if you want the master to die during long quiet windows.
+ssh_persist     = "yes"
+
+[models]
+# Defaults to ../models (relative to the gateway/ package). Override here
+# if you want to point at a different directory (e.g. /usr/local/llm-gateway/
+# models/ in prod).
+# dir = "<gateway-checkout>/models"
+
+[auth]
+# Production: hashed per-user token store managed by `gateway-admin`. File
+# is auto-created with mode 0600 on first use. With this set, only tokens
+# issued via `gateway-admin issue --user <name>` are accepted.
+tokens_file = "~/.config/llm-gateway/tokens.json"
+
+# Inline plaintext tokens (dev / migration only). Checked AFTER the hashed
+# store. Leave empty in production.
+tokens = []
+
+# Phase 6: self-signed TLS so the bearer token never travels in cleartext on
+# the campus LAN. Cert covers all interfaces the gateway binds (see SANs).
+# Distribute the .crt to users; key stays here. Omit both → plain HTTP (dev).
+# [tls]
+# cert_file = "~/.config/llm-gateway/tls.crt"
+# key_file  = "~/.config/llm-gateway/tls.key"
+
+# Phase 6: optional IP allowlist (defense in depth — bearer auth still
+# applies). Restrict to Tailscale + campus subnets so unknown sources can't
+# even hit the auth layer. Empty → no IP filtering.
+# [security]
+# allowlist_cidrs = ["<tailnet-cidr>", "<campus-cidr>", "127.0.0.0/8"]
+
+# -- HA auto-failover (configure on the STANDBY only) -------------------------
+# The standby polls the primary's /health; down >= promote_after_seconds ->
+# self-promotes (starts submitting workers); primary healthy again for
+# demote_after_seconds -> demotes back to passive. Requires passive = true.
+# [failover]
+# peer_health_url        = "https://<gateway-host>:8443/health"
+# promote_after_seconds  = 90
+# demote_after_seconds   = 120
+# check_interval_seconds = 10
+
+# ---------------------------------------------------------------------------
+# Phase 1 — Postgres MIRROR (dual-write). Disabled unless dsn is set.
+# Files (tokens.json, groups/, registry) and usage.db stay AUTHORITATIVE; the
+# mirror only adds a durable copy behind a non-blocking queue. DB slowness or
+# outage never touches the request path: writes queue, then drop past
+# queue_max (counted on /health and /metrics). Schema is applied at startup.
+# [postgres]
+# dsn       = "postgresql://llmgw:PASSWORD@127.0.0.1:5432/llmgw"
+# queue_max = 10000
+# submit_lease_mode = "shadow"   # Phase 2: off | shadow (markers authoritative, leases
+#                                #   alongside, disagreements counted) | enforce (leases
+#                                #   authoritative; DB outage falls back to markers, counted)
+# registry_mode = "shadow"       # Phase 2: off | shadow (shared storage scrape authoritative, self-registered
+#                                #   rows compared, disagreements counted) | enforce (DB is the
+#                                #   registry; shared storage scrape only as fallback, counted)
+# --- and under [gateway] ---
+# worker_registration_secret_file = "/home/CLUSTER_USER/.config/llm-gateway/reg.secret"   # 0600, on GATEWAY_HOST AND the cluster NFS home
+# registration_url = "https://<gateway-host>:8443/v1/workers/register"

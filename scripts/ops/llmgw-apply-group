@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# llmgw-apply-group — install a group TOML on a gateway host the SAFE way.
+#   usage: llmgw-apply-group <staged.toml> <ssh-alias> <remote-groups-dir>
+# Parse-before-write (2026-09-07 incident): the file is parsed with tomllib ON
+# THE TARGET HOST, the live copy is backed up into <groups>/_bak/, and only then
+# is it moved into place (mv = atomic, hot-reload picks it up within ~5 s).
+# Never edits in place, never deletes, never touches any other file.
+set -euo pipefail
+staged="$1"; host="$2"; gdir="$3"
+name="$(basename "$staged")"
+python3 -c 'import tomllib,sys; tomllib.load(open(sys.argv[1],"rb"))' "$staged"   # local parse first
+ts="$(date +%Y%m%d-%H%M%S)"
+scp -q "$staged" "$host:$gdir/.$name.staged-$ts"
+ssh "$host" bash -s -- "$gdir" "$name" "$ts" <<'REMOTE'
+set -euo pipefail
+gdir="$1"; name="$2"; ts="$3"
+staged="$gdir/.$name.staged-$ts"
+python3 -c 'import tomllib,sys; d=tomllib.load(open(sys.argv[1],"rb")); assert d["group"]["name"], "no group.name"' "$staged"
+mkdir -p "$gdir/_bak"
+if [ -f "$gdir/$name" ]; then cp -p "$gdir/$name" "$gdir/_bak/$name.bak-$ts"; fi
+mv -f "$staged" "$gdir/$name"
+echo "installed $gdir/$name (backup: $gdir/_bak/$name.bak-$ts)"
+REMOTE

@@ -1,0 +1,137 @@
+# GLM-5.2 — default route, served via SGLang.
+# https://docs.sglang.io/cookbook/autoregressive/GLM/GLM-5.2
+#
+# Phase 4 (2026-06-29) benchmark settled the backend choice:
+# SGLang v0.5.14 vs vLLM v0.23.0 on identical 8×H200 / FP8 weights →
+# 15× faster decode, 11× higher concurrent throughput, 3.5× lower TTFT.
+# The vLLM tax is `--enforce-eager` (needed to work around a torch.compile
+# deadlock that hangs 7/8 TP ranks on glm_moe_dsa).
+#
+# (vLLM fallback paths were removed 2026-08-17; SGLang is the sole backend for glm-5.2.)
+#
+# Cookbook optimizations (2026-07-31):
+#   - MTP/EAGLE speculative decoding (balanced: steps=1, draft=2)
+#   - DP-Attention (DP=8) — parallelizes MLA across ranks
+#   - DeepEP MoE all-to-all (optimized for FP8)
+#   - chunked-prefill-size 32768 (+34-78% throughput, -39-59% TTFT for 8K+ inputs)
+#   - max-running-requests 80 (balanced for 8K+1K FP8 on 8-GPU node)
+#
+# TEXT-ONLY: No vision encoder. Standard LLM inference.
+[model]
+name           = "glm-5.2"
+display_name   = "GLM 5.2 FP8 (default — SGLang backend)"
+hf_repo        = "zai-org/GLM-5.2-FP8"
+parameters_b   = 753
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/glm-5.2-fp8"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang_v0515.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 8
+ncpus          = 96
+mem            = "1000gb"
+# 12 h: long enough that even a half-day Claude Code / OpenCode session
+# wouldn't hit the wall. The pre-walltime replacement loop in the gateway
+# triggers a successor worker `replacement_lead_seconds` (15 min default)
+# before this expires so requests after the cliff hand off cleanly.
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 8
+pipeline_parallel_size = 1
+# 512K context cap. FP8 KV cache roughly doubles the GPU KV pool:
+# empirically max_total_num_tokens went from 298,176 (bf16) → 540,864 (fp8_e4m3)
+# at mem_fraction_static=0.85. With DP-attention (DP=8), per-rank KV drops
+# further, giving headroom for higher concurrency at long context.
+# Aligned to the actual FP8 KV pool (2026-07-31). With dp-attention removed the
+# pool allocates max_total_num_tokens=503040 (28.80 GB). Advertising 524288 left
+# a ~21K gap where a request passed the config check but failed at the KV pool.
+max_model_len          = 503040    # == measured max_total_num_tokens
+trust_remote_code      = true
+# 0.85: aggressive — leaves ~10 GB per GPU after KV+weights+activations.
+# Acknowledged risk of OOM under concurrency burst or unusual long-prompt
+# patterns. Drop to 0.80 if it bites (proven stable at ~224K cap).
+gpu_memory_utilization = 0.85
+
+# FP8 KV cache on Hopper — our experiment that works (cookbook says Hopper
+# auto-selects bf16, but we forced fp8_e4m3 successfully, giving 2× KV capacity).
+kv_cache_dtype = "fp8_e4m3"
+# attention_backend left unset (= DSA auto-dispatch). Only force "flashmla"
+# (non-sparse) if DSA refuses to accept fp8_e4m3.
+
+# Tool / reasoning parsers — SGLang registers the same names as vLLM 0.23
+# (`glm47` tool parser, `glm45` reasoning parser).
+enable_auto_tool_choice = true
+tool_call_parser        = "glm47"
+reasoning_parser        = "glm45"
+
+# Reasoning defaults are not server-side overrides in SGLang — they're driven
+# by the model's chat template (GLM-5.2 already defaults reasoning_effort='max'
+# in chat_template.jinja). Per-request chat_template_kwargs still wins.
+# Sampling defaults come from generation_config.json (temp=1.0, top_p=0.95).
+enable_thinking_default  = true
+reasoning_effort_default = "max"
+
+# Max concurrent requests (cookbook balanced: ~60-90 for 8K+1K FP8 on 8-GPU).
+# 80 was a throughput-tier value (cookbook "balanced" profile). This gateway
+# serves a handful of users, and every concurrent slot reserves scheduler/state
+# memory that would otherwise be available to the KV pool. Lowered to 16 on
+# 2026-08-01 as part of the quality-first pass — 16 is still far above observed
+# concurrency and returns memory to KV.
+max_running_requests     = 16
+
+# Prometheus /metrics endpoint. Off by default in SGLang; enabling it adds
+# the usual counters/gauges. Used by the worker.pbs idle backstop to detect
+# "doing work" and by operators to attribute TTFT regressions.
+enable_metrics = true
+
+# Performance optimizations via custom_args (cookbook balanced recipe):
+#   --enable-dp-attention --dp 8       DP-attention: parallelize MLA across 8 ranks
+#   --moe-a2a-backend deepep           DeepEP: optimized MoE all-to-all for FP8
+#   --deepep-mode auto                 Auto-select normal/low_latency
+#   --chunked-prefill-size 32768       +34-78% throughput, -39-59% TTFT for 8K+ inputs
+#   --speculative-algorithm EAGLE      MTP speculative decoding (balanced: 1-1-2)
+#   --speculative-num-steps 1          Gentler MTP (low-latency uses 5)
+#   --speculative-eagle-topk 1         Top-1 draft token per step
+#   --speculative-num-draft-tokens 2   2 draft tokens per step (low-latency uses 6)
+# NOTE (2026-07-31): --enable-dp-attention/--dp 8 and --moe-a2a-backend deepep
+# were REMOVED. DP attention partitions the KV pool per DP rank, and a single
+# request is confined to one rank: max_total_num_tokens collapsed 540K -> 181376
+# ("Input length exceeds maximum allowed length (181370)"). DP-attention/DeepEP
+# are concurrency-throughput features; this deployment is few-user/long-context,
+# so single-request context wins. DP attention also silently forced
+# chunked-prefill-size 32768 -> 4096 ("adjusted to avoid MoE kernel issues"),
+# negating the TTFT gain it was added for. EAGLE MTP kept (cheap decode win).
+# chunked-prefill-size: 32768 OOM'd in prefill (job 39671, 2026-07-31):
+#   "Tried to allocate 4.02 GiB. GPU 4 ... 3.63 GiB free" in flash_mla_with_kvcache.
+# The cookbook's 32768 assumes the DP-attention/DeepEP memory layout; with
+# dp-attention removed and mem_fraction_static=0.85 (28.8 GB KV pool) there is
+# no headroom for a 32K prefill chunk. 8192 is 2x the value DP attention was
+# silently clamping it to (4096) and matches SGLang's own large-model default.
+# --speculative-use-rejection-sampling (added 2026-08-01, quality-first pass):
+# EAGLE was running with speculative_use_rejection_sampling=False and
+# accept_threshold_single=1.0, i.e. threshold-based acceptance. Speculative
+# decoding is only PROVABLY distribution-preserving when it uses rejection
+# sampling; without it, at temperature 1.0 the accepted-token distribution
+# deviates from true sampling — trading output fidelity for decode speed,
+# which is the opposite of this deployment's priority. The flag requires
+# topk=1, which --speculative-eagle-topk 1 already satisfies. Keeps the
+# EAGLE speedup while restoring correctness, so it strictly dominates both
+# "leave as-is" and "remove EAGLE".
+custom_args = "--chunked-prefill-size 8192 --speculative-algorithm EAGLE --speculative-num-steps 1 --speculative-eagle-topk 1 --speculative-num-draft-tokens 2 --speculative-use-rejection-sampling"
+
+[gateway]
+# 60 min: long enough for a typical Claude Code / OpenCode session of
+# light back-and-forth to keep the worker warm; reaper still fires on a
+# truly idle window so a forgotten worker doesn't sit on 8× H200 forever.
+# Tune down to 20 if cluster contention becomes a problem.
+idle_timeout_minutes   = 60
+served_model_name      = "glm-5.2"

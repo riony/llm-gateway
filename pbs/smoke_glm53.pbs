@@ -1,0 +1,111 @@
+#!/bin/bash
+#PBS -N GLM53_SMOKE
+#PBS -P PBS_PROJECT
+#PBS -q SCHEDULER_QUEUE
+#PBS -l select=1:ncpus=96:ngpus=8:mem=1000gb
+#PBS -l walltime=04:00:00
+#PBS -j oe
+#
+# GLM-5.3 (full) Tier-0 smoke: standalone TP=8 boot + coherent-output check.
+#
+# glm_moe_dsa arch (same as GLM-5.2). Served via sglang_v0515.sif (the proven
+# glm_moe_dsa SIF) — NOT the glm5_next flash SIF. FP8 weights + fp8_e4m3 KV,
+# EAGLE MTP (1-1-2 + rejection sampling), glm45 reasoning / glm47 tool parsers.
+set -u
+source /etc/profile.d/modules.sh 2>/dev/null || true
+module load cuda/13.1 apptainer/1.4.1 squashfuse/0.5.2 2>/dev/null || true
+export PATH=/opt/pbs/bin:$PATH
+
+SIF="/SHARED_STORAGE/applications/containers/sglang_v0515.sif"
+MODEL="/MODEL_STORE/llm-models/glm-5.3"
+PORT=30890
+SERVED="glm-5.3"
+CTX=65536
+LOG="/tmp/glm53_smoke_${PBS_JOBID%%.*}.log"
+
+echo "=== GLM-5.3 smoke $(date) ==="
+echo "node=$(hostname) job=$PBS_JOBID port=$PORT ctx=$CTX"
+echo "model dir: $(test -d "$MODEL" && echo yes || echo NO)"
+echo "sif: $(test -f "$SIF" && echo yes || echo NO)"
+
+CACHE_ROOT="/MODEL_STORE/.cache/llm-gateway"
+mkdir -p "${CACHE_ROOT}/sglang" "${CACHE_ROOT}/triton" \
+         "${CACHE_ROOT}/torch/inductor" "${CACHE_ROOT}/home" \
+         "${CACHE_ROOT}/deep_gemm/cache" "${CACHE_ROOT}/huggingface" 2>/dev/null || true
+
+apptainer exec --nv --cleanenv \
+  --bind /dev/infiniband:/dev/infiniband --bind /tmp:/tmp \
+  --bind /SHARED_STORAGE:/SHARED_STORAGE \
+  --bind /MODEL_STORE:/MODEL_STORE \
+  --env PYTHONNOUSERSITE=1 \
+  --env PYTHONPATH= \
+  --env HOME="${CACHE_ROOT}/home" \
+  --env XDG_CACHE_HOME="${CACHE_ROOT}" \
+  --env SGLANG_CACHE_DIR="${CACHE_ROOT}/sglang" \
+  --env SGLANG_DG_CACHE_DIR="${CACHE_ROOT}/deep_gemm" \
+  --env TRITON_CACHE_DIR="${CACHE_ROOT}/triton" \
+  --env TORCHINDUCTOR_CACHE_DIR="${CACHE_ROOT}/torch/inductor" \
+  --env HF_HOME="${CACHE_ROOT}/huggingface" \
+  --env FLASHINFER_DISABLE_VERSION_CHECK=1 \
+  --env NCCL_MNNVL_ENABLE=1 \
+  --env NCCL_CUMEM_ENABLE=1 \
+  --env SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0 \
+  "$SIF" \
+  python3 -m sglang.launch_server \
+    --model-path "$MODEL" \
+    --served-model-name "$SERVED" \
+    --port $PORT --host 0.0.0.0 \
+    --tp-size 8 \
+    --trust-remote-code \
+    --context-length "$CTX" \
+    --quantization fp8 \
+    --kv-cache-dtype fp8_e4m3 \
+    --chunked-prefill-size 8192 \
+    --speculative-algorithm EAGLE \
+    --speculative-num-steps 1 \
+    --speculative-eagle-topk 1 \
+    --speculative-num-draft-tokens 2 \
+    --speculative-use-rejection-sampling \
+    --reasoning-parser glm45 \
+    --tool-call-parser glm47 \
+    --mem-fraction-static 0.85 \
+    > "$LOG" 2>&1 &
+SRV=$!
+
+echo "server pid=$SRV, waiting for /health (up to 45 min)..."
+HEALTHY=0
+for i in $(seq 1 540); do
+  sleep 5
+  if ! kill -0 "$SRV" 2>/dev/null; then
+    echo "=== SERVER DIED at $((i*5))s ==="
+    tail -60 "$LOG"
+    exit 1
+  fi
+  code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/health" 2>/dev/null)
+  if [ "$code" = "200" ]; then
+    echo "=== HEALTHY after $((i*5))s ==="
+    HEALTHY=1
+    break
+  fi
+done
+[ "$HEALTHY" = "1" ] || { echo "TIMED OUT"; tail -60 "$LOG"; exit 2; }
+
+echo ""
+echo "=== SMOKE PROMPTS ==="
+smoke() {
+  local label="$1"; local msg="$2"
+  echo "----- $label -----"
+  curl -s -m 300 "http://127.0.0.1:${PORT}/v1/chat/completions" \
+    -H 'Content-Type: application/json' \
+    -d "{\"model\":\"$SERVED\",\"messages\":[{\"role\":\"user\",\"content\":\"$msg\"}],\"max_tokens\":256}" \
+    | python3 -c "import sys,json; d=json.load(sys.stdin); c=d['choices'][0]['message']; print('  content:', repr(c.get('content',''))[:500]); print('  reasoning:', repr(c.get('reasoning_content',''))[:300]); print('  finish:', d['choices'][0].get('finish_reason')); print('  usage:', d.get('usage'))" 2>&1 || echo "  (curl/parse error)"
+}
+
+smoke "say_ok"      "Say OK and nothing else."
+smoke "math"        "What is 17 times 24? Show your work briefly."
+smoke "code"        "Write a Python function fibonacci(n) that returns the nth Fibonacci number."
+smoke "count"       "How many r's are in the word strawberry?"
+
+echo ""
+echo "=== SMOKE COMPLETE $(date) ==="
+tail -5 "$LOG"

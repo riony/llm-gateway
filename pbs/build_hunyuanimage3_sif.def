@@ -1,0 +1,35 @@
+Bootstrap: docker
+From: nvidia/cuda:12.8.0-devel-ubuntu22.04
+
+# HunyuanImage-3.0 container — pins from Tencent's requirements.txt (CUDA 12.8):
+#   torch 2.8.0, transformers 4.57.1, diffusers 0.35.2, flashinfer-python 0.5.0.
+# vLLM is NOT in their requirements — vllm_infer/run_vllm_server.sh installs/uses
+# its own; we install a recent vllm as a base and let their script drive serving.
+# NOTE: flash-attn compile is the main failure risk; pinned to a torch-2.8 wheel.
+
+%post
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update && apt-get install -y python3 python3-pip git wget && rm -rf /var/lib/apt/lists/*
+    pip3 install --no-cache-dir --upgrade pip
+    # Torch 2.8.0 + CUDA 12.8 wheels
+    pip3 install --no-cache-dir torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 \
+        --index-url https://download.pytorch.org/whl/cu128
+    # Tencent's pinned deps
+    pip3 install --no-cache-dir \
+        einops==0.8.1 numpy==2.2.0 pillow==12.0.0 diffusers==0.35.2 \
+        safetensors==0.7.0 tokenizers==0.22.0 "transformers[accelerate,tiktoken]==4.57.1" \
+        "huggingface_hub[cli]" "loguru>=0.7.3" "gradio>=4.21.0"
+    # Performance kernels (flashinfer pinned; flash-attn built against torch 2.8)
+    pip3 install --no-cache-dir flashinfer-python==0.5.0 || echo "WARN: flashinfer install failed"
+    pip3 install --no-cache-dir flash-attn --no-build-isolation || echo "WARN: flash-attn build failed"
+    # vLLM (their run_vllm_server.sh may override/require a specific build)
+    pip3 install --no-cache-dir vllm || echo "WARN: vllm install failed"
+    # Their inference code
+    git clone --depth 1 https://github.com/Tencent-Hunyuan/HunyuanImage-3.0.git /opt/HunyuanImage-3.0
+
+%environment
+    export HUNYUAN_HOME=/opt/HunyuanImage-3.0
+    export PYTHONNOUSERSITE=1
+
+%runscript
+    echo "HunyuanImage-3.0 container — use hunyuanimage.sh backend (run_vllm_server.sh)"

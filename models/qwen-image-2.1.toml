@@ -1,0 +1,42 @@
+# Qwen-Image-2.1 — image generation via ComfyUI.
+# https://huggingface.co/Qwen/Qwen-Image-2.1 (Comfy-Org repack: Comfy-Org/Qwen-Image-2.1)
+#
+# Latest Qwen-Image series: generation + editing in one model, native 2k,
+# strong typography, alpha support. ~20B MMDiT + Qwen3-VL-8B text encoder
+# (BF16: 14.2 + 17.5 GB → fits one H200 easily).
+# Needs ComfyUI >= 0.37 (qwen_image21 node support, PR #16400, merged 09-19).
+# Grassroots-verified 2026-09-21 on ComfyUI 0.37.0 (smoke: 1024x1024 in 20s).
+
+[model]
+name           = "qwen-image-2.1"
+display_name   = "Qwen-Image 2.1 (generation+editing, 2k, Apache 2.0)"
+model_type     = "image_gen"
+hf_repo        = "Comfy-Org/Qwen-Image-2.1"
+parameters_b   = 20
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen-image-2.1"
+default_resolution = "1024x1024"
+
+[backend]
+name           = "comfyui"
+container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "120gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+gpu_memory_utilization = 0.90
+max_model_len          = 4096
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "qwen-image-2.1"

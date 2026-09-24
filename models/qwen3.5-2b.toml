@@ -1,0 +1,49 @@
+# Qwen3.5-2B dense, BF16. 4GB weights, 1 GPU.
+# Full 131K context on 1 GPU.
+# Estimated VRAM: 4GB weights + ~1GB KV + 2GB framework = 7GB / 141GB
+
+# Requires preprocessor_config.json in weights dir for image input.
+# MULTIMODAL: VLM (text+image+video). SGLang auto-detects from config.json.
+[model]
+name           = "qwen3.5-2b"
+display_name   = "Qwen3.5 2B (Dense)"
+hf_repo        = "Qwen/Qwen3.5-2B"
+parameters_b   = 2
+dtype          = "bf16"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3.5-2b"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "32gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 262144
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+enable_metrics         = true
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal <think> tags. Both verified on qwen3-4b before this rollout:
+# tool_call PASS (args parsed), reasoning PASS (split into reasoning_content).
+tool_call_parser       = "auto"
+reasoning_parser       = "qwen3"
+
+[gateway]
+idle_timeout_minutes   = 30
+served_model_name      = "qwen3.5-2b"

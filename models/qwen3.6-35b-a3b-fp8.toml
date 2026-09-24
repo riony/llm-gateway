@@ -1,0 +1,81 @@
+# Qwen3.6-35B-A3B FP8 — MoE model, 35B total / 3B active.
+# Official Qwen FP8 (fine-grained block-128). ~37 GB vs ~72 GB BF16.
+# Newer than Qwen3-30B-A3B, hybrid mamba/attention architecture.
+# Compatible with SGLang v0.5.14 and vLLM v0.23.0.
+
+# Requires preprocessor_config.json in weights dir for image input.
+# MULTIMODAL: VLM (text+image+video). SGLang auto-detects from config.json.
+[model]
+name           = "qwen3.6-35b-a3b-fp8"
+display_name   = "Qwen3.6 35B A3B FP8 (MoE, 3B Active)"
+hf_repo        = "Qwen/Qwen3.6-35B-A3B-FP8"
+parameters_b   = 35
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3.6-35b-a3b-fp8"
+
+[backend]
+name           = "sglang"
+min_version    = "v0.5.14"
+container      = "/usr/local/containers/sglang.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12
+mem            = "120gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 262144
+trust_remote_code      = true
+# DEDICATED single-GPU value (2026-08-19). This file describes the standalone
+# deployment. The course-101 COHOST budget (0.40) is pinned in
+# models/course-101/qwen3.6-35b-a3b-fp8.toml, which is what the course job's
+# MODEL_TOMLS points at.
+#
+# CORRECTION 2026-08-20: this comment previously claimed the cohost was
+# protected by groups/course-101.toml [serving.model_overrides]. It is NOT.
+# worker_multi.pbs reads gpu_memory_utilization / kv_cache_dtype straight from
+# the MODEL TOML (toml_get "${t}" backend_args ...); neither worker.pbs nor
+# worker_multi.pbs reads BACKEND_ARGS_FILE, so the merged group overrides the
+# gateway writes to state/workers/args/*.json are never consumed by anything.
+# The group pin held only because job 47797 had not restarted since 2026-08-13.
+# Requeuing it on 2026-08-20 would have booted this model at 0.85 + fp8_e4m3
+# and starved its three co-tenants. Hence the separate models/course-101/ files.
+# Previously 0.40 here: the cohost figure had leaked into the base, so every
+# DEDICATED worker (e.g. bench job 49198) ran on 40% of an H200 with ~60% of
+# the card idle. gemma-3-12b (0.70/0.38) and qwen3-4b (0.50/0.18) were already
+# split this way; this model and qwen3-embedding-0.6b were not.
+gpu_memory_utilization = 0.85
+# fp8 KV halves per-token KV bytes -> ~2x tokens in the same budget. Matches
+# the sibling qwen3.8-27b-fp8, which runs fp8_e4m3 successfully. NOT applied to
+# the cohost (pinned to "auto" in the group override) to keep the live course
+# deployment's memory profile byte-identical.
+kv_cache_dtype         = "fp8_e4m3"
+enable_metrics         = true
+
+# Parsers added 2026-08-04 (found by scripts/eval/smoke.py). Without
+# tool_call_parser SGLang leaves the model's tool call as raw TEXT in `content`
+# and sets tool_calls=null, so OpenAI-compatible clients silently get no tool
+# call. Without reasoning_parser the thinking block leaks into `content` as
+# literal <think> tags. Both verified on qwen3-4b before this rollout:
+# tool_call PASS (args parsed), reasoning PASS (split into reasoning_content).
+# tool_call_parser: "auto" does NOT work for this model (verified 2026-08-05 on
+# a fresh worker, job 42548). It emits Qwen3-Coder XML-style calls:
+#     <tool_call><function=get_weather><parameter=city>Singapore</parameter>
+#     </function></tool_call>
+# which "auto" resolves to a parser expecting JSON inside <tool_call>, so
+# tool_calls came back [] with the XML left as raw text in `content`.
+# qwen3-4b DOES work with "auto" — the Qwen family is split across both
+# formats, so this must be set per-model, not blanket-applied.
+tool_call_parser       = "qwen3_coder"
+reasoning_parser       = "qwen3"
+
+[gateway]
+idle_timeout_minutes   = 0
+served_model_name      = "qwen3.6-35b-a3b-fp8"
