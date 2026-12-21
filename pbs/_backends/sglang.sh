@@ -98,7 +98,7 @@ sglang_setup_env() {
     # Distinct hosts in PBS's OWN vnode order — deliberately not `sort -u`.
     # The rank loop targets peers with `pbsdsh -n <rank>`, which indexes vnodes
     # in nodefile order. `sort -u` reorders alphabetically, so on a nodefile PBS
-    # hands back unsorted (e.g. g19,g13,g14,g17) the old list dropped the
+    # hands back unsorted (e.g. node19,node13,node14,node17) the old list dropped the
     # alphabetically-first host and kept HEAD_NODE, making every
     # "launching rank N on <node>" line name the wrong machine — precisely when
     # someone is reading those logs to debug a multi-node boot. Rank targeting
@@ -169,6 +169,27 @@ echo "[sglang.sh] cache root: ${USER_CACHE_ROOT}" >&2
 mkdir -p "${USER_CACHE_ROOT}/sglang" "${USER_CACHE_ROOT}/triton" \
          "${USER_CACHE_ROOT}/torch" "${USER_CACHE_ROOT}/home" \
          "${USER_CACHE_ROOT}/deep_gemm/cache" 2>/dev/null || true
+
+# B2a (v0.5.1): this file's own directory (the redaction filter and the key helper live here).
+_LLMGW_BACKEND_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# v0.4.0: start sglang.launch_server's own __main__ with --api-key appended IN MEMORY from
+# the environment (LLMGW_WORKER_KEY, removed before any child process starts).
+_LLMGW_SGLANG_SHIM='import os, runpy, sys
+k = os.environ.pop("LLMGW_WORKER_KEY", "")
+if not k:
+    sys.exit("llmgw: LLMGW_WORKER_KEY missing; refusing to start without the worker key")
+sys.argv = ["sglang.launch_server"] + sys.argv[1:] + ["--api-key", k]
+runpy.run_module("sglang.launch_server", run_name="__main__", alter_sys=True)'
+
+# v0.4.0 (review of f2cc64f, finding 3): is the listening socket on ${PORT} held by THIS
+# job's server? Every LISTEN socket on the port (/proc/net/tcp{,6}) must belong to our uid
+# and its inode must be an open fd of a process in VLLM_PID's tree. Checked before the
+# job ever sends its key to the port, and again every 10 s while it serves. Exit 0 = ours.
+# v0.5.4: the check lives in llmgw_listener.py, shared with vllm.sh.
+sglang_listener_is_ours() {
+    python3 "${_LLMGW_BACKEND_HERE}/llmgw_listener.py" "${PORT}" "${VLLM_PID}"
+}
 
 _sglang_apptainer_cmd() {
     local hf_env=""
@@ -308,6 +329,23 @@ sglang_launch_server() {
         _sglang_log "multimodal: ON (vision encoder loaded)"
     fi
 
+    # v0.3.64 request priority: set only by the gateway ([priority] mode = "enforce",
+    # for the groups in [priority].groups) via worker_submit.sh. Each request carries
+    # the gateway's per-user priority; when the server is full, higher values start
+    # first. A running request is paused only for an arrival at least the threshold
+    # higher. Requests without the field get the default (the user base level).
+    local priority_flags=""
+    if [ "${LLMGW_PRIORITY_SCHEDULING:-}" = "1" ]; then
+        priority_flags="--enable-priority-scheduling"
+        if [ -n "${LLMGW_PRIORITY_PREEMPT_THRESHOLD:-}" ]; then
+            priority_flags="${priority_flags} --priority-scheduling-preemption-threshold ${LLMGW_PRIORITY_PREEMPT_THRESHOLD}"
+        fi
+        if [ -n "${LLMGW_PRIORITY_DEFAULT:-}" ]; then
+            priority_flags="${priority_flags} --default-priority-value ${LLMGW_PRIORITY_DEFAULT}"
+        fi
+        _sglang_log "priority scheduling: ON (${priority_flags})"
+    fi
+
     # Custom args from model TOML [backend_args].custom_args — free-text
     # SGLang flags passed verbatim (e.g. --ep-size, --moe-runner-backend).
     local custom_flags="${CUSTOM_ARGS:-}"
@@ -359,6 +397,7 @@ exec $(_sglang_apptainer_cmd) \\
         ${kv_flags} \\
         ${mm_flags} \\
         ${metrics_flags} \\
+        ${priority_flags} \\
         ${custom_flags} \\
         --nnodes ${NNODES} \\
         --node-rank ${rank} \\
@@ -376,29 +415,59 @@ RANKEOF
         dist_flags="${dist_flags} --node-rank 0"
     fi
 
-    # shellcheck disable=SC2086
-    ${apptainer_run} \
-        "${SGLANG_SIF}" \
-        python3 -m sglang.launch_server \
-            --model-path "${WEIGHTS_DIR}" \
-            --served-model-name "${SERVED_NAME}" \
-            --tp "${TP}" \
-            $([ "${PP:-1}" -gt 1 ] && echo "--pp-size ${PP}") \
-            --context-length "${MAX_LEN}" \
-            --mem-fraction-static "${GPU_MEM_UTIL}" \
-            --trust-remote-code \
-            ${tool_flags} \
-            ${hicache_flags} \
-            ${kv_flags} \
-            ${mm_flags} \
-            ${metrics_flags} \
-            ${custom_flags} \
-            ${dist_flags} \
-            --host 0.0.0.0 \
-            --port "${PORT}" \
-        > "${VLLM_LOG}" 2>&1 &
+    # v0.4.0: with a per-job worker key (identity groups), start SGLang's own __main__
+    # through a shim that appends --api-key from the environment: the key never appears in
+    # /proc/<pid>/cmdline (sys.argv is changed in memory only). Unset = unchanged launch.
+    local entry=(python3 -m sglang.launch_server)
+    local keyed=0
+    if [ -n "${APPTAINERENV_LLMGW_WORKER_KEY:-}" ]; then
+        entry=(python3 -c "${_LLMGW_SGLANG_SHIM}")
+        keyed=1
+        # B2a: only the gateway can reach a keyed server, so it may set request ids and
+        # priorities by header (x-override-rid / x-override-priority; it strips any a client
+        # sends). Never on an unkeyed server, where anyone could use them.
+        export APPTAINERENV_SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES=1
+        _sglang_log "worker key: ON (the server enforces this job's key; /health and /metrics stay open; header overrides on; log redacted)"
+    fi
+    # B2a: the argv is built once, with exactly the word splitting the launch always had,
+    # then started one of two ways. Unkeyed (every launch before B2a, and course-101's
+    # worker_multi.pbs): output straight to the log, as before. Keyed: through the redaction
+    # filter (_sglang_redact_sink). $! is the server either way, never the filter.
+    # shellcheck disable=SC2086,SC2206
+    local cmd=(${apptainer_run}
+        "${SGLANG_SIF}"
+        "${entry[@]}"
+            --model-path "${WEIGHTS_DIR}"
+            --served-model-name "${SERVED_NAME}"
+            --tp "${TP}"
+            $([ "${PP:-1}" -gt 1 ] && echo "--pp-size ${PP}")
+            --context-length "${MAX_LEN}"
+            --mem-fraction-static "${GPU_MEM_UTIL}"
+            --trust-remote-code
+            ${tool_flags}
+            ${hicache_flags}
+            ${kv_flags}
+            ${mm_flags}
+            ${metrics_flags}
+            ${priority_flags}
+            ${custom_flags}
+            ${dist_flags}
+            --host 0.0.0.0
+            --port "${PORT}")
+    if [ "${keyed}" = "1" ]; then
+        "${cmd[@]}" > >(_sglang_redact_sink) 2>&1 &
+    else
+        "${cmd[@]}" > "${VLLM_LOG}" 2>&1 &
+    fi
     VLLM_PID=$!
     _sglang_log "SGLang PID: ${VLLM_PID}"
+}
+
+# B2a: a keyed server's output passes through llmgw_redact.py before it reaches the log:
+# SGLang prints its ServerArgs with api_key in plain text (B0 test, job 88067). The key
+# reaches the filter through the environment, never its argv.
+_sglang_redact_sink() {
+    exec python3 -u "${_LLMGW_BACKEND_HERE}/llmgw_redact.py" APPTAINERENV_LLMGW_WORKER_KEY > "${VLLM_LOG}"
 }
 
 # ============================ sglang_wait_server_ready ========================
@@ -412,7 +481,18 @@ sglang_wait_server_ready() {
             tail -80 "${VLLM_LOG}" 2>/dev/null | sed 's|^|[sglang-fail] |' || true
             return 1
         fi
-        if curl -fsS --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
+        if [ -n "${LLMGW_WORKER_HDR_FILE:-}" ]; then
+            # v0.4.0: ready only when the server on this port enforces THIS job's key:
+            # 401 without it AND 200 with it (a squatter on the port cannot do both).
+            local anon
+            anon=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" 2>/dev/null || true)
+            if [ "${anon}" = "401" ] && sglang_listener_is_ours && \
+               curl -fsS --max-time 3 -H @"${LLMGW_WORKER_HDR_FILE}" "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
+                local elapsed=$(( $(date +%s) - started_at ))
+                _sglang_log "SGLang ready after ${elapsed}s (worker key enforced)"
+                return 0
+            fi
+        elif curl -fsS --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
             local elapsed=$(( $(date +%s) - started_at ))
             _sglang_log "SGLang ready after ${elapsed}s"
             return 0
@@ -462,3 +542,4 @@ vllm_wait_ray_cluster()   { sglang_wait_ray_cluster "$@"; }
 vllm_launch_server()      { sglang_launch_server "$@"; }
 vllm_wait_server_ready()  { sglang_wait_server_ready "$@"; }
 vllm_cleanup()            { sglang_cleanup "$@"; }
+vllm_listener_is_ours()   { sglang_listener_is_ours "$@"; }

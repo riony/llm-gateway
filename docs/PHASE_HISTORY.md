@@ -121,7 +121,7 @@ per user.
 ## Phase 1 — `worker.pbs` + helpers + registry contract (2026-06-27)
 
 **Goal:** long-lived generic worker driven by a model TOML, with a
-self-shutdown backstop and a JSON-on-shared storage registry that a future gateway
+self-shutdown backstop and a JSON-on-shared-storage registry that a future gateway
 can read.
 
 **Deliverable:** `pbs/worker.pbs`, `scripts/worker_submit.sh`,

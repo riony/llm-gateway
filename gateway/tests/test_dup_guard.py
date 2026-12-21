@@ -1,5 +1,5 @@
 """Duplicate-boot guards (2026-09-07, jobs 59010 / 59510): the stale-cache
-submit guard must honour cross-group sharing, and the shared storage scrape must carry a
+submit guard must honour cross-group sharing, and the file scrape must carry a
 worker forward when its file could not be read. No cluster, no Postgres."""
 import asyncio, functools, json
 from types import SimpleNamespace

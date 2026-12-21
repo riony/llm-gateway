@@ -1,7 +1,7 @@
 [project]
 name = "llm-gateway"
 dynamic = ["version"]
-description = "On-demand frontier-LLM gateway for the the HPC centre the GPU cluster H200 cluster"
+description = "On-demand frontier-LLM gateway for the SITE cluster1 H200 cluster"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115",

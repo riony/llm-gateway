@@ -4,7 +4,7 @@
 # (MB/s, 25s sample) and ETA (hrs). Prints one pipe-delimited row per job.
 set -u
 GS=/MODEL_STORE/llm-models
-shared storage=/MODEL_STORE/llm-models
+STORE=/MODEL_STORE/llm-models
 declare -A TOTAL=(
   [deepseek-v4-pro-fp8]=1496 [deepseek-v4-flash-fp8]=274
   [nemotron-3-ultra-550b-fp8]=563 [nemotron-3.5-lightning-30b-bf16]=62
@@ -19,7 +19,7 @@ declare -A JOB_DIR=(
   [NEMOTRON_LIGHT_DL]=nemotron-3.5-lightning-30b-bf16
   [MUSE_DL]=muse-glimmer-30b
 )
-size_of(){ local n="$1" b=0; for base in "$GS" "$shared storage"; do
+size_of(){ local n="$1" b=0; for base in "$GS" "$STORE"; do
   b=$(du -sb "$base/$n" 2>/dev/null | cut -f1)
   [ -n "${b:-}" ] && [ "$b" -gt 0 ] && { echo "$b"; return; }; done; echo 0; }
 
@@ -38,12 +38,12 @@ while read -r jid q dqst; do
   # resolve target dir: explicit job map first, then DEST in the pbs file, then fallback
   dest=""
   if [ -n "${JOB_DIR[$nm]:-}" ]; then
-    dest="$shared storage/${JOB_DIR[$nm]}"
+    dest="$STORE/${JOB_DIR[$nm]}"
   else
     f="$HOME/CHECKOUT_ROOT/llm-gateway/pbs/${nm}.pbs"
     [ -f "$f" ] && dest=$(grep -oE '^DEST=[^[:space:]]+' "$f" | head -1 | cut -d= -f2-)
   fi
-  [ -z "$dest" ] && dest="$shared storage/${nm}"
+  [ -z "$dest" ] && dest="$STORE/${nm}"
   dname=$(basename "$dest")
   cur=$( size_of "$dname" )
   sleep 25

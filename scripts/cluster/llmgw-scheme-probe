@@ -1,0 +1,275 @@
+#!/usr/bin/python3
+"""llmgw-scheme-probe -- the gateway's read-only view of one cluster head for the free
+scheme (Phase B slice B1, the internal user-platform plan).
+
+Runs as the GATEWAY account on a login node: over the gateway's own SSH master on cluster1,
+and as the forced command of a dedicated key on cluster2:
+
+  restrict,command="/path/llmgw-scheme-probe --forced --drop-dir /scratch/llmgw-enrol" ssh-ed25519 ... llm-gateway/scheme
+
+In forced mode the request arrives in SSH_ORIGINAL_COMMAND, is split as argv (never given
+to a shell), and the drop directory must be the pinned one. Verbs (JSON on stdout):
+
+  eligibility NAME        eligible | ineligible | unknown for one account name, with the
+                          AD GUID and SID. Positive evidence only: a missing user, a
+                          disabled or locked account, or a zone that is not enabled is
+                          'ineligible'; a timeout, a directory error, an unparseable reply
+                          or a failed control lookup (the gateway account itself must
+                          resolve) is 'unknown' -- an outage never reads as a deletion.
+  enrol-dir DIR           creates DIR (owner = this account, mode 1733) or verifies it is
+                          exactly that; never repairs a directory someone else owns
+  enrol-check DIR CODE    looks for the proof file DIR/CODE without following links and
+                          without opening it: a regular file, one link, mode 0600, at most
+                          4 KiB. A found file is removed (consumed) whatever its state; a
+                          valid one reports its owner and that owner's eligibility.
+
+A user proves they control a cluster login by creating the file, e.g.
+  install -m 600 /dev/null /scratch/llmgw-enrol/<code>
+The directory is 1733 (anyone may create, nobody else may list, and the sticky bit stops
+anyone but the file's owner and this account from removing or renaming an entry), so a
+file's owner uid is the proof. Every directory check uses the open directory's fd, so a
+swapped path between check and use cannot redirect it.
+
+Python 3.6 compatible (the cluster2 head's /usr/bin/python3 is 3.6.8; cluster1 has 3.9).
+"""
+import json
+import os
+import pwd
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import time
+
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+CODE_RE = re.compile(r"^[a-z2-7]{20,40}$")
+DIR_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,255}$")
+DIR_MODE = 0o1733
+FILE_MODE = 0o600
+MAX_SIZE = 4096
+TIMEOUT = 20
+ADQUERY = "/usr/bin/adquery"
+GETENT = "/usr/bin/getent"
+FIELDS = ("accountDisabled", "accountLocked", "zoneEnabled", "passwordExpired", "guid", "sid")
+
+
+class Refused(Exception):
+    pass
+
+
+def _run(argv):
+    try:
+        p = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=TIMEOUT,
+                           universal_newlines=True, env={"PATH": "/usr/bin:/bin", "LANG": "C"})
+        return p.returncode, p.stdout, p.stderr
+    except subprocess.TimeoutExpired:
+        return None, "", "timeout"
+    except OSError as e:
+        return None, "", "exec failed: %s" % e.strerror
+
+
+def _getent(name):
+    """('present', uid) | ('absent', None) | ('error', detail)"""
+    rc, out, err = _run([GETENT, "passwd", name])
+    if rc == 0:
+        parts = out.strip().split("\n")[0].split(":")
+        if len(parts) >= 3 and parts[0].lower() == name and parts[2].isdigit():
+            return "present", int(parts[2])
+        return "error", "getent: unexpected reply"
+    if rc == 2:
+        return "absent", None
+    return "error", "getent rc=%s %s" % (rc, (err or "").strip()[:80])
+
+
+def _adquery(name):
+    """('found', fields) | ('absent', None) | ('error', detail). The exit status is not
+    trusted: a missing user prints 'Error: No such user' with rc 0 for some option sets."""
+    rc, out, err = _run([ADQUERY, "user", "-d", "-k", "-e", "-y", "-B", "-i", name])
+    text = (out or "") + "\n" + (err or "")
+    if re.search(r"^Error: No such user\b", text, re.M):
+        return "absent", None
+    if rc is None:
+        return "error", "adquery %s" % err
+    fields = {}
+    for line in (out or "").splitlines():
+        k, sep, v = line.partition(":")
+        if sep and k.strip() in FIELDS:
+            fields[k.strip()] = v.strip()
+    missing = [f for f in FIELDS if f not in fields]
+    if rc != 0 or missing:
+        return "error", "adquery rc=%s missing=%s" % (rc, ",".join(missing))
+    for f in ("accountDisabled", "accountLocked", "zoneEnabled", "passwordExpired"):
+        if fields[f] not in ("true", "false"):
+            return "error", "adquery: %s=%r" % (f, fields[f][:20])
+    if not re.match(r"^[0-9a-fA-F-]{32,40}$", fields["guid"]) or not re.match(r"^S-1-[0-9-]{3,120}$", fields["sid"]):
+        return "error", "adquery: unexpected guid/sid"
+    return "found", fields
+
+
+def eligibility(name):
+    name = name.strip().lower()
+    if not NAME_RE.match(name):
+        raise Refused("bad name")
+    me = pwd.getpwuid(os.geteuid()).pw_name.lower()
+    # control lookup: if the directory cannot resolve the account running this, nothing it
+    # says about anyone else is evidence
+    c_state, _ = _getent(me)
+    a_state, _ = _adquery(me)
+    if c_state != "present" or a_state != "found":
+        return {"name": name, "outcome": "unknown", "detail": "control lookup failed (directory unavailable?)"}
+    g_state, g_val = _getent(name)
+    a_state, a_val = _adquery(name)
+    if g_state == "error" or a_state == "error":
+        return {"name": name, "outcome": "unknown",
+                "detail": "; ".join(str(v) for s, v in ((g_state, g_val), (a_state, a_val)) if s == "error")}
+    if a_state == "absent":
+        return {"name": name, "outcome": "ineligible", "detail": "no such directory account"}
+    out = {"name": name, "guid": a_val["guid"].lower(), "sid": a_val["sid"],
+           "password_expired": a_val["passwordExpired"] == "true"}
+    if g_state == "absent":
+        out.update(outcome="ineligible", detail="not provisioned on this cluster")
+    elif a_val["accountDisabled"] == "true":
+        out.update(outcome="ineligible", detail="account disabled", uid=g_val)
+    elif a_val["accountLocked"] == "true":
+        out.update(outcome="ineligible", detail="account locked", uid=g_val)
+    elif a_val["zoneEnabled"] != "true":
+        out.update(outcome="ineligible", detail="not enabled in this cluster's zone", uid=g_val)
+    else:
+        out.update(outcome="eligible", detail="", uid=g_val)
+    return out
+
+
+def _open_dir(path):
+    """fd of DIR, refusing a symlink as the last component, someone else's directory or
+    any mode other than 1733."""
+    if not DIR_RE.match(path) or "/../" in path + "/" or "/./" in path + "/":
+        raise Refused("bad directory")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as e:
+        raise Refused("directory unavailable: %s" % e.strerror)
+    st = os.fstat(fd)
+    if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != DIR_MODE:
+        os.close(fd)
+        raise Refused("directory not owned by this account with mode 1733")
+    return fd
+
+
+def enrol_dir(path):
+    if not DIR_RE.match(path):
+        raise Refused("bad directory")
+    try:
+        os.mkdir(path, 0o700)            # then fchmod: mkdir's mode is filtered by the umask
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if os.fstat(fd).st_uid == os.geteuid():
+                os.fchmod(fd, DIR_MODE)
+        finally:
+            os.close(fd)
+        created = True
+    except FileExistsError:
+        created = False
+    fd = _open_dir(path)
+    os.close(fd)
+    return {"dir": path, "ok": True, "created": created}
+
+
+def _lstat_at(dfd, name):
+    """lstat relative to the open directory (never follows a link, never opens the file:
+    the gateway account cannot read a 0600 file of another user, and need not)."""
+    return os.stat(name, dir_fd=dfd, follow_symlinks=False)
+
+
+def enrol_check(path, code):
+    if not CODE_RE.match(code):
+        raise Refused("bad code")
+    dfd = _open_dir(path)
+    try:
+        try:
+            st = _lstat_at(dfd, code)
+        except FileNotFoundError:
+            return {"found": False}
+        problem = None
+        if not stat.S_ISREG(st.st_mode):
+            problem = "not a regular file"
+        elif st.st_nlink != 1:
+            problem = "more than one link"
+        elif stat.S_IMODE(st.st_mode) != FILE_MODE:
+            problem = "mode is not 0600"
+        elif st.st_size > MAX_SIZE:
+            problem = "file too large"
+        elif st.st_uid == os.geteuid():
+            problem = "created by the gateway account"
+        try:                                 # consumed, valid or not
+            if stat.S_ISDIR(st.st_mode):
+                os.rmdir(code, dir_fd=dfd)   # an empty one; a filled one stays (litter, never proof)
+            else:
+                os.unlink(code, dir_fd=dfd)
+            removed = True
+        except OSError as e:
+            removed = False
+            if not problem:
+                problem = "could not remove: %s" % e.strerror
+        if problem:
+            return {"found": True, "ok": False, "problem": problem, "removed": removed}
+        try:
+            owner = pwd.getpwuid(st.st_uid).pw_name.lower()
+        except KeyError:
+            return {"found": True, "ok": False, "problem": "owner uid does not resolve", "uid": st.st_uid}
+        res = {"found": True, "ok": True, "uid": st.st_uid, "owner": owner,
+               "age_s": max(0, int(time.time() - st.st_mtime))}
+        el = eligibility(owner)
+        if el.get("uid") not in (None, st.st_uid):
+            el = {"name": owner, "outcome": "unknown", "detail": "uid of the file and of the directory disagree"}
+        res["eligibility"] = el
+        return res
+    finally:
+        os.close(dfd)
+
+
+def dispatch(argv, pinned_dir=None):
+    if not argv:
+        raise Refused("no verb")
+    verb, args = argv[0], argv[1:]
+    if verb == "eligibility" and len(args) == 1:
+        return eligibility(args[0])
+    if verb in ("enrol-dir", "enrol-check"):
+        if not args:
+            raise Refused("usage")
+        if pinned_dir is not None and args[0] != pinned_dir:
+            raise Refused("directory not allowed for this key")
+        if verb == "enrol-dir" and len(args) == 1:
+            return enrol_dir(args[0])
+        if verb == "enrol-check" and len(args) == 2:
+            return enrol_check(args[0], args[1])
+    raise Refused("usage")
+
+
+def main(argv):
+    pinned = None
+    if argv[:1] == ["--forced"]:
+        rest = argv[1:]
+        if len(rest) != 2 or rest[0] != "--drop-dir" or not DIR_RE.match(rest[1]):
+            print(json.dumps({"error": "bad forced-command line"}))
+            return 2
+        pinned = rest[1]
+        try:
+            argv = shlex.split(os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+        except ValueError:
+            print(json.dumps({"error": "unparseable request"}))
+            return 2
+        # the gateway may send the program path first (it runs the same argv on cluster1)
+        if argv and os.path.basename(argv[0]) == "llmgw-scheme-probe":
+            argv = argv[1:]
+    try:
+        out = dispatch(argv, pinned)
+    except Refused as e:
+        print(json.dumps({"error": str(e)}))
+        return 2
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

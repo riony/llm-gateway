@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# llmgw-renew-tls — daily TLS expiry check, and renewal for a `tailscale cert` pair (v0.3.66).
+#
+#   llmgw-renew-tls [--check-only] [--days N]
+#
+# Reads [tls] cert_file / key_file (and [gateway] bind_port) from the gateway config.
+#
+#   --check-only   any host (GATEWAY_HOST's commercial *.<your-domain>): exit 1 when fewer than
+#                  N days remain -- an alarm only, nothing is changed.
+#   default        the STANDBY_HOST standby (tailscale cert): when fewer than N days remain, renew
+#                  with `tailscale cert`, validate the new pair (same hostname, later expiry,
+#                  key matches), archive the old pair, install, hand over, and verify the gateway
+#                  serves the new certificate. File-based `tailscale cert` installs are never
+#                  renewed for you.
+#
+# Every run first checks that the gateway SERVES the installed certificate: a failed earlier
+# hand-over can never turn into a later green run (v0.3.66 review). A hand-over happens only
+# from an approved release: the checkout contains the highest vMAJOR.MINOR.PATCH tag AND its
+# runtime files on disk match that tag (runtime fingerprint; docs-only commits are fine,
+# uncommitted or unreleased runtime edits are not). Eligibility is checked BEFORE a renewal
+# installs anything. Every failure exits 1 so the unit is marked failed and journalctl says why.
+# Env (tests): LLM_GATEWAY_CONFIG, LLMGW_REPO, TAILSCALE, LLMGW_TLS_VERIFY_HOST (default: the
+# configured bind_host, or 127.0.0.1 when it binds all addresses).
+set -euo pipefail
+
+CONFIG=${LLM_GATEWAY_CONFIG:-$HOME/.config/llm-gateway/config.toml}
+REPO=${LLMGW_REPO:-$HOME/CHECKOUT_ROOT/llm-gateway}
+TAILSCALE=${TAILSCALE:-tailscale}
+DAYS=21
+CHECK_ONLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --check-only) CHECK_ONLY=1 ;;
+        --days) DAYS=$2; shift ;;
+        *) echo "usage: $0 [--check-only] [--days N]" >&2; exit 2 ;;
+    esac
+    shift
+done
+[[ "$DAYS" =~ ^[0-9]+$ ]] || { echo "--days must be a number" >&2; exit 2; }
+
+fail() { echo "llmgw-renew-tls: FAILED: $*" >&2; exit 1; }
+
+read -r CERT KEY PORT BIND < <(python3 - "$CONFIG" <<'PY'
+import os, sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+t, g = d.get("tls") or {}, d.get("gateway") or {}
+b = str(g.get("bind_host", "") or "")
+print(os.path.expanduser(t.get("cert_file", "")), os.path.expanduser(t.get("key_file", "")),
+      int(g.get("bind_port", 8443)), "127.0.0.1" if b in ("", "0.0.0.0", "::") else b)
+PY
+)
+[ -s "$CERT" ] && [ -s "$KEY" ] || fail "no [tls] cert_file/key_file in $CONFIG"
+VHOST=${LLMGW_TLS_VERIFY_HOST:-$BIND}
+
+cn()      { openssl x509 -noout -subject -nameopt RFC2253 -in "$1" | sed -n 's/.*CN=\([^,]*\).*/\1/p'; }
+end_s()   { date -d "$(openssl x509 -noout -enddate -in "$1" | cut -d= -f2)" +%s; }
+pubhash() { openssl x509 -noout -pubkey -in "$1" | sha256sum | cut -c1-32; }
+fpr()     { openssl x509 -noout -fingerprint -sha256 -in "$1"; }
+served()  { echo | timeout 8 openssl s_client -connect "$VHOST:$PORT" -servername "$HOST" 2>/dev/null \
+                | openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
+
+# approved release: highest vX.Y.Z tag, contained in HEAD, runtime files on disk == that tag
+release_ok() {
+    local tag
+    tag=$(git -C "$REPO" tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+    [ -n "$tag" ] || { REASON="no vX.Y.Z release tag in $REPO"; return 1; }
+    git -C "$REPO" merge-base --is-ancestor "$tag" HEAD 2>/dev/null \
+        || { REASON="$REPO HEAD does not contain the latest release $tag"; return 1; }
+    local fp
+    fp=$(python3 - "$REPO" "$tag" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/gateway")
+from llm_gateway.fingerprint import Fingerprinter, from_git
+disk = Fingerprinter(sys.argv[1]).compute()[0]
+want = from_git(sys.argv[1], sys.argv[2])[0]
+print("same" if disk and disk == want else f"differ disk={disk} {sys.argv[2]}={want}")
+PY
+) || { REASON="runtime fingerprint could not be computed in $REPO"; return 1; }
+    [ "$fp" = same ] || { REASON="runtime files in $REPO do not match release $tag ($fp)"; return 1; }
+    RELEASE=$tag
+}
+
+handover_and_verify() {   # hand over from the approved release; succeed only when the installed cert is SERVED
+    release_ok || fail "$1; hand-over not allowed: $REASON"
+    "$REPO/scripts/ops/llm-gateway-ctl" handover || fail "hand-over failed ($1)"
+    local want; want=$(fpr "$CERT")
+    for _ in $(seq 1 15); do
+        [ "$(served)" = "$want" ] && { echo "ok: $HOST served on $VHOST:$PORT after hand-over from $RELEASE"; return 0; }
+        sleep 2
+    done
+    fail "after the hand-over $VHOST:$PORT still does not serve the installed certificate ($1)"
+}
+
+HOST=$(cn "$CERT")
+LEFT=$(( ($(end_s "$CERT") - $(date +%s)) / 86400 ))
+
+# 1. the gateway must serve the installed certificate (a failed earlier hand-over stays red)
+NOW_SERVED=$(served)
+[ -n "$NOW_SERVED" ] || fail "cannot read the certificate served on $VHOST:$PORT (gateway down?)"
+if [ "$NOW_SERVED" != "$(fpr "$CERT")" ]; then
+    [ "$CHECK_ONLY" = 1 ] && fail "$VHOST:$PORT serves a different certificate than the installed $CERT"
+    handover_and_verify "the installed certificate is not served"
+fi
+
+# 2. expiry
+if openssl x509 -noout -checkend $(( DAYS * 86400 )) -in "$CERT" >/dev/null; then
+    echo "ok: $HOST certificate valid for $LEFT more days (threshold $DAYS), served on $VHOST:$PORT"
+    exit 0
+fi
+[ "$CHECK_ONLY" = 1 ] && fail "$HOST certificate has $LEFT day(s) left (< $DAYS): renew it now"
+
+# 3. eligibility BEFORE anything is installed
+release_ok || fail "$HOST certificate has $LEFT day(s) left but nothing was installed: $REASON"
+echo "renewing: $HOST certificate has $LEFT day(s) left (< $DAYS); release $RELEASE"
+TMP=$(mktemp -d); chmod 700 "$TMP"; trap 'rm -rf "$TMP"' EXIT
+"$TAILSCALE" cert --cert-file "$TMP/new.crt" --key-file "$TMP/new.key" "$HOST" || fail "tailscale cert exited $?"
+
+# validate before touching anything
+[ "$(cn "$TMP/new.crt")" = "$HOST" ] || fail "renewed certificate is for '$(cn "$TMP/new.crt")', not $HOST"
+[ "$(end_s "$TMP/new.crt")" -gt "$(end_s "$CERT")" ] || fail "renewed certificate does not expire later than the current one"
+openssl x509 -noout -checkend $(( DAYS * 86400 )) -in "$TMP/new.crt" >/dev/null || fail "renewed certificate still expires within $DAYS days"
+[ "$(pubhash "$TMP/new.crt")" = "$(openssl pkey -pubout -in "$TMP/new.key" | sha256sum | cut -c1-32)" ] \
+    || fail "renewed key does not match the renewed certificate"
+
+# archive the old pair, install the new one (atomic per file, same modes as before)
+TS=$(date +%Y%m%d-%H%M%S)
+ARCH="$(dirname "$CERT")/archive"; mkdir -p "$ARCH"
+cp -p "$CERT" "$ARCH/$(basename "$CERT").$TS"
+cp -p "$KEY"  "$ARCH/$(basename "$KEY").$TS"
+install -m 644 "$TMP/new.crt" "$CERT.new" && mv "$CERT.new" "$CERT"
+install -m 600 "$TMP/new.key" "$KEY.new"  && mv "$KEY.new" "$KEY"
+echo "installed; old pair archived as $ARCH/*.$TS"
+
+handover_and_verify "renewed $HOST ($(( ($(end_s "$CERT") - $(date +%s)) / 86400 )) days)"

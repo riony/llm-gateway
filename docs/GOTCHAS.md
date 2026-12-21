@@ -608,6 +608,37 @@ reason.
 
 ---
 
+### #36 — Caching-bar design: pool parity measures a proxy; hit rate is the quantity
+
+**Symptom:** Round-1 HiCache A/B (2026-09-12, GLM-5.3, 6 bars pre-registered) failed
+write_back on "device-pool parity >= 0.97x control" (510,272 vs 580,480 tokens =
+0.879x) — while write_back was simultaneously the STRONGEST arm where it mattered:
+c20 TPOT 121.8 ms vs write_through 228.7 ms and control 236.0 ms, and c20
+token-weighted combined L1+L2 hit 0.471 vs write_through 0.136. The bar as written
+fails the better configuration.
+
+**Cause:** With a working host tier, the device pool is L1 and the host pool is L2;
+the quantity users feel is the end-to-end hit rate (share of prompt tokens served
+from cache vs re-prefilled cold). Device-pool size is a proxy that ignores L2
+entirely. "A smaller L1 backed by a working L2 can beat a larger L1 alone."
+
+**Fix:** Re-specify caching bars as: token-weighted combined L1+L2 hit rate >= X and
+cold-prefill share <= Y, measured per concurrency leg. On this stack (v0.5.18) that
+is computable two ways — `sglang:prefill_effective_tokens_total{mode=host_hit|device_hit|input}`
+rates from /metrics, or offline from the engine log's
+`Prefill batch ... #cached-token:` lines (token-weighted). Tooling: `r_hitrate.py` in
+the spike dir (STANDBY_HOST `~/spike-vllm-hisparse/`). Round-2 bars were pre-registered with this metric (c20 hit
+>= 0.40).
+
+**Second lesson (crediting fixes):** a discrete cliff (host hits 55k -> 118 tok/s
+between c12 and c20) is not bandwidth saturation — that shape is backpressure or a
+fallback switching in. Characterize the mechanism (10-s instrumentation across the
+transition, identify which counter moves with the cliff) BEFORE adopting a policy
+change that "fixes" it; otherwise the fix is credited the way a no-op flag gets
+credited (see the DSpark align-flag audit, 2026-09-11).
+
+---
+
 ## Pattern observations
 
 - ~1 numbered gotcha per ~3 hours of dev time. Most were filesystem-/

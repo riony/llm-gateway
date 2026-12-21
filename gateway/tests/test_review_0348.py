@@ -56,6 +56,8 @@ def _lease_registry():
     cfg = _cfg(postgres_dsn="postgresql://fake", submit_lease_mode="enforce", gateway_id="unit.7",
                cold_start_max_seconds=3600)
     reg = WorkerRegistry(cfg=cfg, ssh=SimpleNamespace())
+    # The lease store is faked below; model its writable prerequisite too.
+    reg.job_control.check_database = AsyncMock(return_value=(True, ""))
     reg._marker_claim = AsyncMock(side_effect=lambda served, claim_id=None: {"gateway_id": "unit.7", "claim_id": claim_id})
     reg._marker_release = AsyncMock()
     reg._marker_find = AsyncMock(return_value=None)

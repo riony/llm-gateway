@@ -40,7 +40,12 @@ async def read_self_registered(dsn: str, *, stale_after_seconds: int = 900) -> l
             cur = await con.execute("""
                 select reg_file, jobid, model, served_model_name, host, port, state, started_at,
                        last_activity, idle_timeout_minutes, walltime_seconds, grp,
-                       extract(epoch from heartbeat_at)::bigint as heartbeat
+                       extract(epoch from heartbeat_at)::bigint as heartbeat,
+                       -- v0.3.64 (schema v5); reads false before the column exists
+                       coalesce((to_jsonb(workers) ->> 'priority_scheduling')::boolean, false)
+                           as priority_scheduling,
+                       -- B2a (schema v10); reads false before the column exists
+                       coalesce((to_jsonb(workers) ->> 'worker_key')::boolean, false) as worker_key
                 from workers
                 where source = 'self'
                   and (state = 'ready' or heartbeat_at > now() - make_interval(secs => %s))""",

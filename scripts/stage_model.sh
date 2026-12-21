@@ -21,9 +21,9 @@
 #   outbound HF bandwidth.
 #
 # Queue:
-#   We submit to `DATAMOVER_QUEUE` (project `PBS_PROJECT_ADMIN`). This is the the GPU cluster PBS
+#   We submit to `DATAMOVER_QUEUE` (project `PBS_PROJECT_ADMIN`). This is the cluster1 PBS
 #   queue purpose-built for bulk-transfer jobs (per memory:
-#   internal notes — the GPU cluster queues include QUEUE_FREE / SCHEDULER_QUEUE_DEDICATED /
+#   internal notes — cluster1 queues include QUEUE_FREE / SCHEDULER_QUEUE_DEDICATED /
 #   SCHEDULER_QUEUE / QUEUE_B / DATAMOVER_QUEUE).
 #
 #   CAVEAT: An older note in the same memory says the `dm1` datamover queue
@@ -32,7 +32,7 @@
 #     ssh CLUSTER_USER@HEAD_NODE \
 #       'nohup bash -lc "<download body from this PBS heredoc>" \
 #        > stage.log 2>&1 &'
-#   The head node is on the GPU cluster and has outbound HTTPS; that path avoids the
+#   The head node is on cluster1 and has outbound HTTPS; that path avoids the
 #   queue entirely.
 ###############################################################################
 set -euo pipefail
@@ -94,7 +94,7 @@ if [ -d "${WEIGHTS_DIR}" ] && [ "$(find "${WEIGHTS_DIR}" -maxdepth 2 -name '*.sa
     [ "${FORCE:-0}" = "1" ] || exit 0
 fi
 
-# MODEL_STORE is NOT mounted on the head node (compute/datamover only).
+# SCRATCH_STORE is NOT mounted on the head node (compute/datamover only).
 # The PBS job body does its own mkdir on the datamover, so a local mkdir
 # failure here is expected and harmless for shared storage targets.
 mkdir -p "${WEIGHTS_DIR}" 2>/dev/null || true

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pull gateway code from the bare origin on the the GPU cluster head (/SHARED_STORAGE) and
+# Pull gateway code from the bare origin on the cluster1 head (/SHARED_STORAGE) and
 # deploy the NEWEST v* TAG — not the branch tip. Runs via cron every 5 minutes.
 #
 # DEPLOY-ON-TAG (2026-09-06): untagged commits never reach production. To ship:
@@ -37,7 +37,14 @@ fi
 
 BEFORE=$(git rev-parse HEAD 2>/dev/null || echo "none")
 # Fetch tags (and master, for reference only). --force so a moved tag updates.
-git fetch --tags --force origin master 2>> "$LOG"
+# Bounded (v0.8.13): a hung origin (NFS or shared storage stall) must not leave a fetch running into the
+# next cron runs. On a failure or a timeout nothing is deployed and the next run tries again.
+rc=0
+timeout 120 git fetch --tags --force origin master 2>> "$LOG" || rc=$?
+if [ "$rc" -ne 0 ]; then
+    echo "$(date -Iseconds) git fetch failed (exit $rc; 124 = the 120 s timeout) — nothing deployed" >> "$LOG"
+    exit "$rc"
+fi
 TAG=$(git tag -l 'v*' --sort=-v:refname | head -n1)
 if [ -z "$TAG" ]; then
     echo "$(date -Iseconds) no v* tag on origin — nothing to deploy" >> "$LOG"
@@ -115,6 +122,35 @@ if [ -f "$REPO/scripts/ops/llm-gateway-head-sync.sh" ]; then
     echo "$(date -Iseconds) head sync OK -> $HEAD_TARGET" >> "$LOG"
   else
     echo "$(date -Iseconds) WARNING: head sync FAILED (cluster copy may lag this tag; see llmgw-drift)" >> "$LOG"
+  fi
+fi
+
+# 3c. v0.4.0 read-only tree for identity groups (plan 3a.2). Only when the directory
+#     exists on the head, belongs to us and is not group/other-writable (root creates it
+#     once); otherwise skipped silently -- no identity group can run without it anyway.
+#     Files land without group/other write: an identity account shares our POSIX group,
+#     and anything it could write in this tree would let it escape its forced command.
+TREE_TARGET="${LLMGW_TREE_TARGET:-CLUSTER_USER@HEAD_NODE_IP:/usr/local/llm-gateway}"
+if [ -f "$REPO/scripts/ops/llm-gateway-head-sync.sh" ] && [ "${LLMGW_TREE_SYNC:-1}" = "1" ]; then
+  _th="${TREE_TARGET%%:*}"; _td="${TREE_TARGET#*:}"
+  if ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlPath=none "$_th" \
+       "test -d '$_td' && [ \"\$(stat -c %U '$_td')\" = \"\$(whoami)\" ] && [ \$(( 0\$(stat -c %a '$_td') & 022 )) -eq 0 ]" 2>/dev/null; then
+    if HEAD_SYNC_RSYNC_EXTRA="--chmod=Dgo-w,Fgo-w" head_sync "$REPO" "$BEFORE" "$AFTER" "$TREE_TARGET" >> "$LOG" 2>&1; then
+      _ww=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlPath=none "$_th" "find '$_td' -perm /022 | head -5" 2>/dev/null)
+      # the forced command is the security boundary: its installed copy must be this tag's
+      _sf="scripts/cluster/llmgw-submit-shell"
+      _lh=$(git -C "$REPO" hash-object "$REPO/$_sf" 2>/dev/null)
+      _rh=$(ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlPath=none "$_th" "git hash-object '$_td/$_sf'" 2>/dev/null)
+      if [ -n "$_ww" ]; then
+        echo "$(date -Iseconds) WARNING: read-only tree has group/other-writable paths: $_ww" >> "$LOG"
+      elif [ -z "$_lh" ] || [ "$_lh" != "$_rh" ]; then
+        echo "$(date -Iseconds) WARNING: $_sf on the head ($_rh) is not this tag's ($_lh)" >> "$LOG"
+      else
+        echo "$(date -Iseconds) tree sync OK -> $TREE_TARGET (forced command $_lh)" >> "$LOG"
+      fi
+    else
+      echo "$(date -Iseconds) WARNING: tree sync FAILED -> $TREE_TARGET" >> "$LOG"
+    fi
   fi
 fi
 

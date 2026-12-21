@@ -40,7 +40,7 @@ pip install "sglang[diffusion]" --prerelease=allow
 
 # Serve Flux.1-schnell from a local path
 sglang serve \
-  --model-path /MODEL_STORE/llm-models/flux-schnell \
+  --model-path /SCRATCH_STORE/llm-models/flux-schnell \
   --model-type diffusion \
   --host 0.0.0.0 \
   --port 30000
@@ -81,7 +81,7 @@ Also supports LoRA management via `/v1/set_lora`, `/v1/list_loras`, etc.
 
 ```bash
 # --model-path accepts both HF repo IDs and local directory paths
-sglang serve --model-path /MODEL_STORE/llm-models/flux-schnell
+sglang serve --model-path /SCRATCH_STORE/llm-models/flux-schnell
 ```
 
 The local directory must contain the standard diffusers layout (`model_index.json`, `transformer/`, `vae/`, `text_encoder/`, etc.). Auto-detection checks for `model_index.json` with `_diffusers_version`.
@@ -109,7 +109,7 @@ This is fragile (pip writes to a read-only SIF's overlay). Better to rebuild.
 
 #### 1.5 OpenAI compatibility
 
-**✅ Native** — no translation layer needed. The gateway's existing `POST /v1/images/generations` route can proxy directly to SGLang's endpoint. The existing `demo_image_gen.py` and Open WebUI integration will work unchanged.
+**✅ Native** — no translation layer needed. The gateway's existing `POST /v1/images/generations` route can proxy directly to SGLang's endpoint. The Open WebUI integration will work unchanged.
 
 #### 1.6 Installation complexity inside Apptainer
 
@@ -205,14 +205,14 @@ Aquiles-Image uses Diffusers' `from_pretrained()` under the hood, which accepts:
 
 ```bash
 # Point HF_HOME to the shared storage cache so models load from local cache
-export HF_HOME=/MODEL_STORE/.cache/huggingface
+export HF_HOME=/SCRATCH_STORE/.cache/huggingface
 aquiles-image serve --model "black-forest-labs/FLUX.1-schnell" --host 0.0.0.0 --port 5500
 ```
 
 For models downloaded to a flat directory:
 ```bash
 # The --model arg accepts any path that diffusers' from_pretrained can load
-aquiles-image serve --model "/MODEL_STORE/llm-models/flux-schnell" --host 0.0.0.0 --port 5500
+aquiles-image serve --model "/SCRATCH_STORE/llm-models/flux-schnell" --host 0.0.0.0 --port 5500
 ```
 
 #### 2.4 Container availability
@@ -242,7 +242,7 @@ The Dockerfile is based on `nvidia/cuda:13.0.0-base-ubuntu22.04`, installs Pytho
 - Requires CUDA 13.0+ (H200 is fine)
 - Needs flash-attention wheel for the Hopper architecture
 - The Docker entrypoint is just `exec "$@"` — clean for Apptainer
-- Volumes for HF cache: bind `/MODEL_STORE/.cache/huggingface` → `/root/.cache/huggingface`
+- Volumes for HF cache: bind `/SCRATCH_STORE/.cache/huggingface` → `/root/.cache/huggingface`
 
 #### 2.7 Supported models
 
@@ -287,7 +287,7 @@ Via `extra_model_paths.yaml`:
 ```yaml
 # extra_model_paths.yaml
 shared_models:
-    base_path: /MODEL_STORE/llm-models
+    base_path: /SCRATCH_STORE/llm-models
     checkpoints: flux-schnell/
     vae: flux-schnell/vae/
     unet: flux-schnell/transformer/
@@ -396,9 +396,9 @@ apptainer build aquiles-image.sif docker://f4k3r22/aquiles-image:latest
 ```bash
 # Key launch command:
 apptainer exec --nv --cleanenv \
-    --bind /MODEL_STORE:/MODEL_STORE \
+    --bind /SCRATCH_STORE:/SCRATCH_STORE \
     --bind /SHARED_STORAGE:/SHARED_STORAGE \
-    --env HF_HOME=/MODEL_STORE/.cache/huggingface \
+    --env HF_HOME=/SCRATCH_STORE/.cache/huggingface \
     --env PYTHONNOUSERSITE=1 \
     aquiles-image.sif \
     aquiles-image serve \

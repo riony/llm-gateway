@@ -1,10 +1,12 @@
 """gateway-admin CLI — issue / revoke / list / show bearer tokens.
 
-Token store path resolution (same order as the gateway):
-    --tokens-file FLAG
-    $LLM_GATEWAY_TOKENS_FILE
-    [auth].tokens_file in $LLM_GATEWAY_CONFIG / ./config.toml / ~/.config/...
-    ~/.config/llm-gateway/tokens.json   (default)
+Config: ONE file, chosen once (after v0.8.10, from its review): --config, else $LLM_GATEWAY_CONFIG,
+else ~/.config/llm-gateway/config.toml. An explicit choice that is missing or not valid TOML, or
+an unparseable canonical file, is refused (exit 2). ./config.toml is never read implicitly (a
+stale dev copy in gateway/ once defeated the standby guard); pass --config to use it.
+
+Token store path: --tokens-file, else $LLM_GATEWAY_TOKENS_FILE, else [auth].tokens_file of that
+config, else ~/.config/llm-gateway/tokens.json.
 
 The plaintext token is printed exactly once at `issue`. The store keeps only
 the SHA-256 hash + a 12-char prefix for human-readable revocation.
@@ -14,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
 import tomllib
 from pathlib import Path
@@ -25,29 +28,122 @@ from .tokens import TokenRecord, TokenStore
 DEFAULT_TOKENS_FILE = Path.home() / ".config" / "llm-gateway" / "tokens.json"
 
 
-def _resolve_tokens_file(arg: Optional[str], config_arg: Optional[str]) -> Path:
+class ConfigRefused(Exception):
+    """The config gateway-admin was told to use (or the canonical one) cannot be used."""
+
+
+def _canonical_config() -> Path:
+    return Path.home() / ".config" / "llm-gateway" / "config.toml"
+
+
+def _present(path) -> bool:
+    """True if `path` (symlinks followed) can be looked up; False only if it is genuinely absent
+    (ENOENT or ENOTDIR, a dangling symlink included). Any other lookup error, such as EACCES on a
+    parent directory or ELOOP, is raised as OSError. pathlib.Path.exists() raises only some of
+    these on Python 3.11/3.12 and hides them all on 3.14, and os.path.exists() hides them all, so
+    neither can tell "absent" from "cannot look" (v0.8.12)."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _resolve_config(config_arg: Optional[str]) -> tuple[Optional[Path], dict]:
+    """The ONE gateway config this CLI reads, and its parsed content (review of v0.8.10).
+
+    --config, else $LLM_GATEWAY_CONFIG: must exist and parse (an empty --config is refused; an
+    empty $LLM_GATEWAY_CONFIG counts as unset). Else the canonical service config, which must
+    parse if anything is there. Only a canonical entry that is genuinely absent means "no
+    config" ({} and the defaults): a broken symlink, an unreadable directory or any other lookup
+    error is refused, because "no config" would also mean "not a standby" (review r1 #1). Never
+    ./config.toml implicitly: which file wins must not depend on the working directory."""
+    if config_arg is not None:
+        if not config_arg.strip():
+            raise ConfigRefused("--config is empty")
+        explicit, src = config_arg, "--config"
+    else:
+        explicit, src = os.environ.get("LLM_GATEWAY_CONFIG") or "", "$LLM_GATEWAY_CONFIG"
+    path = Path(explicit).expanduser() if explicit else _canonical_config()
+    label = f"{src} {path}" if explicit else str(path)
+    try:
+        os.lstat(path)                              # the entry itself, a symlink included
+    except (FileNotFoundError, NotADirectoryError):
+        if explicit:
+            raise ConfigRefused(f"{label}: no such file")
+        return None, {}
+    except OSError as exc:
+        raise ConfigRefused(f"{label}: cannot be looked up ({type(exc).__name__})")
+    if path.is_symlink():
+        try:
+            present = _present(path)
+        except OSError as exc:
+            raise ConfigRefused(f"{label}: a symlink whose target cannot be looked up ({type(exc).__name__})")
+        if not present:
+            raise ConfigRefused(f"{label}: a symlink whose target is missing")
+    try:
+        return path, tomllib.loads(path.read_text())
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigRefused(f"{label}: not readable as TOML ({type(exc).__name__})")
+
+
+def _note_ignored_cwd_config(chosen: Optional[Path]) -> None:
+    cwd = Path("config.toml")
+    try:
+        if cwd.is_file() and (chosen is None or cwd.resolve() != chosen.resolve()):
+            print(f"NOTE: ignoring ./config.toml (gateway-admin reads only --config, $LLM_GATEWAY_CONFIG or "
+                  f"{_canonical_config()}; using {chosen or 'no config file'})", file=sys.stderr)
+    except OSError:
+        pass
+
+
+def _config_raw(args) -> dict:
+    """The parsed config main() resolved; resolves it if called without main() (scheme_cli, tests)."""
+    raw = getattr(args, "_config_raw", None)
+    if raw is None:
+        _, raw = _resolve_config(getattr(args, "config", None))
+    return raw
+
+
+def _resolve_tokens_file(arg: Optional[str], raw: dict) -> Path:
     if arg:
         return Path(arg).expanduser()
     env = os.environ.get("LLM_GATEWAY_TOKENS_FILE")
     if env:
         return Path(env).expanduser()
-    cfg_path = config_arg or os.environ.get("LLM_GATEWAY_CONFIG")
-    candidates = [
-        cfg_path,
-        "./config.toml",
-        str(Path.home() / ".config" / "llm-gateway" / "config.toml"),
-    ]
-    for c in candidates:
-        if not c or not Path(c).exists():
-            continue
-        try:
-            raw = tomllib.loads(Path(c).read_text())
-        except Exception:
-            continue
-        tf = raw.get("auth", {}).get("tokens_file")
-        if tf:
-            return Path(tf).expanduser()
+    tf = raw.get("auth", {}).get("tokens_file")
+    if tf:
+        return Path(tf).expanduser()
     return DEFAULT_TOKENS_FILE
+
+
+# Token-sync repair (2026-11): commands that change the token store, and commands that write the
+# token mirror. Both are refused on a standby (its tokens.json is overwritten from the primary every
+# minute, so a change there is silently lost: seen 2026-09-18).
+TOKEN_MUTATIONS = {"issue", "revoke", "move", "set-models", "purge-revoked"}
+MIRROR_WRITERS = {"pg-backfill", "pg-audit-reconcile"}
+ROLE_FILE = Path.home() / ".config" / "llm-gateway" / "role"
+
+
+def _host_guard(cmd: str, raw: dict) -> Optional[int]:
+    """None = allowed; otherwise the exit code after printing why (stderr). Only the resolved
+    config decides: a role file alone, or another passive file, never refuses a primary."""
+    if cmd not in TOKEN_MUTATIONS and cmd not in MIRROR_WRITERS:
+        return None
+    if not bool(raw.get("gateway", {}).get("passive", False)):
+        return None
+    try:
+        role = ROLE_FILE.read_text().strip()
+    except OSError:
+        role = ""
+    if cmd in TOKEN_MUTATIONS and role == "active-promoted":
+        print("WARNING: this is a PROMOTED standby. The change applies here, but the returning primary will "
+              "not see it, and this host's next sync pull after demotion overwrites it.", file=sys.stderr)
+        return None
+    print(f"REFUSED: this host's gateway config says passive = true (a standby{', role ' + role if role else ''}). "
+          f"{'Its tokens.json is overwritten from the primary every minute, so this change would be lost. ' if cmd in TOKEN_MUTATIONS else ''}"
+          f"Run `gateway-admin {cmd}` on the primary.", file=sys.stderr)
+    return 2
 
 
 def _print_record(r: TokenRecord, *, verbose: bool = False) -> None:
@@ -85,11 +181,19 @@ def cmd_usage(store: TokenStore, args: argparse.Namespace) -> int:
 
     merged: dict[str, dict] = {}
     for p in paths:
-        if not p.exists():
-            continue
-        db = UsageDB(p)
-        for row in db.report(group=args.group, user=args.user,
-                             since_epoch=since_epoch, by=args.by):
+        try:
+            if not _present(p):                     # absent: skipped, as before
+                continue
+        except OSError as exc:                      # there but unreadable: never silently skipped
+            print(f"ERROR: cannot look up {p} ({type(exc).__name__}); no report printed.", file=sys.stderr)
+            return 2
+        try:
+            rows = list(UsageDB(p).report(group=args.group, user=args.user,
+                                          since_epoch=since_epoch, by=args.by))
+        except (sqlite3.Error, OSError) as exc:     # there but not a readable usage database
+            print(f"ERROR: cannot read {p} ({type(exc).__name__}); no report printed.", file=sys.stderr)
+            return 2
+        for row in rows:
             key = str(row["k"])
             if key in merged:
                 for f in ("requests", "prompt", "completion", "cached"):
@@ -180,10 +284,14 @@ def cmd_revoke(store: TokenStore, args: argparse.Namespace) -> int:
 def cmd_audit(store: TokenStore, args: argparse.Namespace) -> int:
     """Print the JSONL audit trail (token mutations with actor + ts)."""
     path = store.audit_path
-    if not path.exists():
+    try:
+        lines = path.read_text().splitlines() if _present(path) else None
+    except (OSError, UnicodeDecodeError) as exc:    # never "no audit trail" for one we cannot read
+        print(f"ERROR: cannot read the audit trail {path} ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    if lines is None:
         print(f"(no audit trail yet at {path})")
         return 0
-    lines = path.read_text().splitlines()
     if args.last:
         lines = lines[-args.last:]
     for line in lines:
@@ -235,9 +343,27 @@ def cmd_purge_revoked(store: TokenStore, args: argparse.Namespace) -> int:
         if days < 0:
             print("ERROR: --older-than must be non-negative", file=sys.stderr)
             return 2
-    n = store.purge_revoked(older_than_days=days)
+    # Token-sync repair (B4): purge only revocations Postgres holds durably (same prefix AND hash,
+    # revoked there), so the file never drops the only copy of a revocation. No Postgres: refused.
+    try:
+        import psycopg
+        with psycopg.connect(_resolve_dsn(args), connect_timeout=10) as con:
+            con.read_only = True
+            durable = {(p, h) for p, h in con.execute(
+                "select prefix, hash from tokens where revoked_at is not null").fetchall()}
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"REFUSED: cannot read the Postgres token mirror ({type(e).__name__}); nothing purged. "
+              "A revocation is only purged from the file once Postgres holds it.", file=sys.stderr)
+        return 2
+    n = store.purge_revoked(older_than_days=days, durable=durable)
     cutoff_desc = f"older than {days} day(s)" if days is not None else "any age"
     print(f"purged {n} revoked token(s) ({cutoff_desc})")
+    kept = store.last_purge_kept_not_durable
+    if kept:
+        print(f"kept {len(kept)} revoked token(s) that Postgres does not hold yet: {', '.join(kept)} "
+              "(the gateway's token reconciler delivers them; run purge-revoked again later)")
     return 0
 
 
@@ -299,15 +425,13 @@ def _resolve_dsn(args) -> str:
         return args.dsn
     if os.environ.get("LLMGW_PG_DSN"):
         return os.environ["LLMGW_PG_DSN"]
-    cfg_path = args.config or os.environ.get("LLM_GATEWAY_CONFIG")
-    for c in [cfg_path, "config.toml", Path.home() / ".config/llm-gateway/config.toml"]:
-        if c and Path(c).exists():
-            try:
-                dsn = tomllib.loads(Path(c).read_text()).get("postgres", {}).get("dsn", "")
-                if dsn:
-                    return dsn
-            except Exception:
-                pass
+    try:
+        dsn = _config_raw(args).get("postgres", {}).get("dsn", "")
+    except ConfigRefused as exc:
+        print(f"REFUSED: {exc}. Nothing was changed.", file=sys.stderr)
+        sys.exit(2)
+    if dsn:
+        return dsn
     print("ERROR: no Postgres DSN (--dsn, $LLMGW_PG_DSN, or [postgres].dsn in config)", file=sys.stderr)
     sys.exit(2)
 
@@ -325,12 +449,86 @@ def cmd_pg_parity(store: TokenStore, args: argparse.Namespace) -> int:
     """Compare files/SQLite against the Postgres mirror; exit 1 on mismatch."""
     from .db.backfill import parity
     usage_db = Path(args.usage_db).expanduser() if args.usage_db else Path.home() / ".config/llm-gateway/usage.db"
-    return 0 if parity(_resolve_dsn(args), usage_db, store.path) else 1
+    since = str(_config_raw(args).get("postgres", {}).get("token_audit_since", "") or "") or None
+    return 0 if parity(_resolve_dsn(args), usage_db, store.path, audit_since=since) else 1
+
+
+def cmd_pg_audit_reconcile(store: TokenStore, args: argparse.Namespace) -> int:
+    """R5: deliver audit lines missing from token_audit, with a provenance record (dry run default)."""
+    from . import audit_reconcile as ar
+    from .tokens import _iso_now
+    dsn = _resolve_dsn(args)
+    if not args.apply:
+        st = ar.dry_run(dsn, store)
+        print(f"audit file {store.audit_path.name}: {st['lines']} non-empty lines, sha256 {st['sha256']}")
+        print(f"missing in postgres: {len(st['missing'])}")
+        for n, e, _h in st["missing"]:
+            print(f"  line {n} {e.get('ts')} {e.get('action')} actor={e.get('actor')} prefix={e.get('prefix', '')}"
+                  + (f" tokens={','.join(e['tokens'])}" if isinstance(e.get("tokens"), list) else ""))
+        print(f"postgres rows not in the file: {len(st['pg_only'])}")
+        for i, t, a in st["pg_only"]:
+            print(f"  pg id {i} {t} {a}")
+        print(f"postgres rows without src_hash (legacy): {st['legacy']}")
+        if st["unparseable"]:
+            print(f"file lines not parseable (never delivered): {', '.join(map(str, st['unparseable']))}")
+        if st["missing"]:
+            print(f"to deliver: gateway-admin pg-audit-reconcile --apply --expect {len(st['missing'])} "
+                  f"--file-sha256 {st['sha256']} --reason '...'   (owner approval required)")
+        return 1 if (st["missing"] or st["pg_only"] or st["legacy"]) else 0
+    if args.expect is None or not args.file_sha256 or not args.reason:
+        print("ERROR: --apply needs --expect, --file-sha256 and --reason (from a dry run)", file=sys.stderr)
+        return 2
+    try:
+        res = ar.apply(dsn, store, expect=args.expect, file_sha256=args.file_sha256, reason=args.reason,
+                       actor=store._actor(None), now_iso=_iso_now)
+    except ar.ApplyFailed as e:
+        print(f"FAILED: {e}", file=sys.stderr)
+        return 3
+    except RuntimeError as e:                   # refusals: nothing written
+        print(str(e), file=sys.stderr)
+        return 2
+    except TimeoutError as e:
+        print(f"REFUSED: {e}; nothing written", file=sys.stderr)
+        return 2
+    except Exception as e:                      # class only: a database message can carry row values
+        from .token_reconcile import error_label
+        print(f"FAILED ({error_label(e)}). Run the dry run again before anything else.", file=sys.stderr)
+        return 3
+    print(f"delivered: {res['inserted']} row(s) inserted ({res['already_present']} already present), "
+          f"including the audit_reconcile summary")
+    return 0
+
+
+def cmd_pg_mirror_gaps(store: TokenStore, args: argparse.Namespace) -> int:
+    """List this host's rows in the priority window that the Postgres mirror lacks (read-only);
+    exit 1 when there are any. For an operator to review before any repair."""
+    import datetime
+    import time as _time
+    from .db.backfill import HOST, mirror_gaps
+    usage_db = Path(args.usage_db).expanduser() if args.usage_db else Path.home() / ".config/llm-gateway/usage.db"
+    now = int(_time.time())
+    res = mirror_gaps(_resolve_dsn(args), usage_db, args.src or HOST, now - int(args.hours * 3600),
+                      now - int(args.grace))
+    fmt = lambda ts: datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    print(f"source {res['src_gateway']}: rows with ts {fmt(res['since'])} .. {fmt(res['until'])}")
+    n = 0
+    for table in ("usage", "priority_estimates"):
+        r = res[table]
+        n += len(r["missing"])
+        print(f"{table:<20} local {r['local']:>8}  mirrored {r['mirrored']:>8}  missing {len(r['missing']):>6}")
+        for m in r["missing"][:args.limit]:
+            print("  " + "  ".join(f"{k}={fmt(v) if k == 'ts' else v}" for k, v in m.items()))
+        if len(r["missing"]) > args.limit:
+            print(f"  ... {len(r['missing']) - args.limit} more (--limit)")
+    print("MIRROR GAPS: none" if not n else f"MIRROR GAPS: {n} row(s); review them before any repair "
+          "(docs/PRIORITY_HISTORY_READINESS.md section 6)")
+    return 1 if n else 0
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="gateway-admin", description=__doc__.splitlines()[0])
-    p.add_argument("--config",       help="gateway config TOML (for tokens_file resolution)")
+    p.add_argument("--config",       help="gateway config TOML (default $LLM_GATEWAY_CONFIG, else "
+                                          "~/.config/llm-gateway/config.toml; never ./config.toml implicitly)")
     p.add_argument("--tokens-file",  help="path to tokens.json (overrides config + env)")
     sub = p.add_subparsers(dest="cmd", required=True)
 
@@ -387,6 +585,8 @@ def main(argv: list[str] | None = None) -> int:
 
     pp = sub.add_parser("purge-revoked",
                         help="permanently remove revoked tokens from the file")
+    pp.add_argument("--dsn", help="override [postgres].dsn (prefer PGPASSWORD in env over a password in the DSN); "
+                                  "purge needs the mirror to confirm each revocation is durable")
     pp.add_argument("--older-than",
                     help="only purge tokens revoked more than this many days ago "
                          "(e.g. '30' or '30d'). Default: purge all revoked.")
@@ -409,10 +609,54 @@ def main(argv: list[str] | None = None) -> int:
         pg.add_argument("--dsn", help="override [postgres].dsn (prefer PGPASSWORD in env over a password in the DSN)")
         pg.add_argument("--usage-db", help="path to usage.db (default ~/.config/llm-gateway/usage.db)")
         pg.set_defaults(func=fn)
+    par = sub.add_parser("pg-audit-reconcile",
+                         help="deliver audit lines missing from token_audit with a provenance record "
+                              "(dry run unless --apply; configured primary only)")
+    par.add_argument("--dsn", help="override [postgres].dsn (prefer PGPASSWORD in env over a password in the DSN)")
+    par.add_argument("--apply", action="store_true", help="write (needs --expect, --file-sha256, --reason)")
+    par.add_argument("--expect", type=int, help="number of missing lines, from the dry run")
+    par.add_argument("--file-sha256", help="the audit file's sha256, from the dry run")
+    par.add_argument("--reason", help="why (recorded in the provenance line)")
+    par.set_defaults(func=cmd_pg_audit_reconcile)
+    pgg = sub.add_parser("pg-mirror-gaps", help="list this host's priority-window rows missing from the Postgres "
+                                                  "mirror (read-only; exit 1 when any)")
+    pgg.add_argument("--dsn", help="override [postgres].dsn (prefer PGPASSWORD in env over a password in the DSN)")
+    pgg.add_argument("--usage-db", help="path to usage.db (default ~/.config/llm-gateway/usage.db)")
+    pgg.add_argument("--src", help="src_gateway of this host's rows (default: the hostname)")
+    pgg.add_argument("--hours", type=float, default=6.0, help="window back from now (default 6: the scoring window)")
+    pgg.add_argument("--limit", type=int, default=50, help="rows listed per table (default 50)")
+    pgg.add_argument("--grace", type=float, default=15, help="skip rows younger than this, still in the mirror "
+                                                            "queue (default 15 s, as the mirror audit)")
+    pgg.set_defaults(func=cmd_pg_mirror_gaps)
+
+    from .keys_cli import add_parsers as _add_key_parsers     # v0.4.0
+    _add_key_parsers(sub)
+    from .scheme_cli import add_parsers as _add_scheme_parsers  # Phase B (B1)
+    _add_scheme_parsers(sub)
+    from .workerauth_cli import add_parsers as _add_worker_auth_parsers  # Phase B (B2a)
+    _add_worker_auth_parsers(sub)
 
     args = p.parse_args(argv)
-    tokens_path = _resolve_tokens_file(args.tokens_file, args.config)
-    store = TokenStore(tokens_path)
+    try:
+        cfg_path, raw = _resolve_config(args.config)
+    except ConfigRefused as exc:
+        print(f"REFUSED: {exc}. Nothing was changed.", file=sys.stderr)
+        return 2
+    _note_ignored_cwd_config(cfg_path)
+    args._config_raw = raw
+    # keys / worker-auth call config.load(args.config), which has its own ./config.toml fallback
+    # for a None path: give them the resolved file, or an explicitly empty one (defaults only).
+    args.config = str(cfg_path) if cfg_path is not None else os.devnull
+    refused = _host_guard(args.cmd, raw)
+    if refused is not None:
+        return refused
+    tokens_path = _resolve_tokens_file(args.tokens_file, raw)
+    try:
+        store = TokenStore(tokens_path)
+    except OSError as exc:      # e.g. a tokens directory without search permission (v0.8.12)
+        print(f"REFUSED: cannot open the token store {tokens_path} ({type(exc).__name__}). "
+              "No token was changed.", file=sys.stderr)
+        return 2
     return args.func(store, args)
 
 

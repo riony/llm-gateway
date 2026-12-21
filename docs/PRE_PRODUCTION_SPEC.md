@@ -135,7 +135,7 @@ display_name = "GLM 5.2 FP8 (default — SGLang backend)"
 hf_repo = "zai-org/GLM-5.2-FP8"
 parameters_b = 753
 dtype = "fp8"
-weights_dir = "/MODEL_STORE/llm-models/glm-5.2-fp8"
+weights_dir = "/SCRATCH_STORE/llm-models/glm-5.2-fp8"
 
 [backend]
 name = "sglang"                    # or "vllm"
@@ -249,7 +249,7 @@ Files on shared storage at `{registry_dir}/<jobid>[__served].json`:
   "jobid": "27324.PBS_SERVER",
   "model": "glm-5.2",
   "served_model_name": "glm-5.2",
-  "host": "COMPUTE_NODE_g06",
+  "host": "node06",
   "port": 30000,
   "state": "pending | ready | failed | stopped",
   "started_at": "2026-07-09T10:30:00+08:00",
@@ -268,7 +268,7 @@ Files on shared storage at `{registry_dir}/<jobid>[__served].json`:
 
 ### 2.6 Resilience Mechanisms (Verified)
 
-1. **Submit markers** (`workers.py`): `{served_name}.submitting` on shared shared storage FS prevents two gateways racing to boot the same model. TTL-based expiry (`cold_start_max_seconds + 60s`).
+1. **Submit markers** (`workers.py`): `{served_name}.submitting` on shared FS prevents two gateways racing to boot the same model. TTL-based expiry (`cold_start_max_seconds + 60s`).
 2. **Pre-walltime replacement loop** (`workers.py._maybe_submit_replacements`): polls every 60s; boots successor when remaining walltime < `replacement_lead_seconds` (default 900s = 15 min). Old forward goes to `_draining_forwards`; new traffic routes to successor.
 3. **Stale-registry reaper** (`workers.py._reap_stale_registry`): lists alive PBS jobs via qstat; removes registry JSON for jobs PBS no longer knows about. Runs even on passive secondaries.
 4. **Self-idle backstop** (in `worker.pbs`): worker monitors backend `/metrics`; exits after idle timeout. A dead gateway can never strand GPUs.

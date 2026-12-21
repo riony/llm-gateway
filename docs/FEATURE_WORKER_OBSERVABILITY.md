@@ -23,7 +23,7 @@ The LLM Gateway currently has three gaps in worker management and observability:
 
 | Component | File | Role |
 |-----------|------|------|
-| `workers.py` | `WorkerRegistry` | Manages live workers via registry JSON files on shared shared storage storage |
+| `workers.py` | `WorkerRegistry` | Manages live workers via registry JSON files on shared storage |
 | `usage.py` | `UsageDB` (SQLite) | Per-request token usage tracking (user, group, model, tokens, latency) |
 | `webadmin.py` | Admin routes | UI endpoints: overview, serving config, groups, models, metrics |
 | `config.py` | `GatewayConfig`, `GroupSpec`, `ModelSpec` | Parses `groups/*.toml` and `models/*.toml` into config objects |
@@ -71,7 +71,7 @@ Returns a unified view of all group × model combinations:
       "has_active_worker": true,
       "active_worker": {
         "jobid": "34820.PBS_SERVER",
-        "host": "COMPUTE_NODE_g06",
+        "host": "node06",
         "started_at": "2026-07-19T18:00:00",
         "state": "ready"
       }
@@ -145,7 +145,7 @@ CREATE TABLE IF NOT EXISTS job_history (
     pbs_project     TEXT NOT NULL,           -- "PBS_PROJECT_COURSE"
     model           TEXT NOT NULL,           -- "qwen3.6-35b-a3b-fp8"
     served_name     TEXT NOT NULL,           -- "qwen3.6-35b-a3b-fp8"
-    host            TEXT,                    -- "COMPUTE_NODE_g06"
+    host            TEXT,                    -- "node06"
     state           TEXT NOT NULL,           -- "submitted|ready|stopped|failed|crashed"
     started_at      TEXT,                    -- ISO timestamp
     ended_at        TEXT,                    -- ISO timestamp (NULL while running)
@@ -286,7 +286,7 @@ SGLang/vLLM logs are plain text (10-50 MB per job). A database (SQLite full-text
 **Directory structure:**
 
 ```
-/MODEL_STORE/llm-gateway/logs/
+/SCRATCH_STORE/llm-gateway/logs/
 ├── course-101/
 │   └── qwen3.6-35b-a3b-fp8/
 │       └── 34820/
@@ -346,7 +346,7 @@ New endpoint: `GET /v1/admin/workers/{jobid}/pbs-stats`
     "ncpus": 12
   },
   "remaining_walltime": "299:44:31",
-  "exec_host": "COMPUTE_NODE_g06/4*12"
+  "exec_host": "node06/4*12"
 }
 ```
 

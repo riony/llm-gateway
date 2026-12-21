@@ -16,6 +16,12 @@ import tomllib
 import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
+from .priority import PrioritySettings, parse_settings
+from .scheme import SchemeSettings, parse_settings as parse_scheme_settings
+from .slots import SlotSettings, parse_settings as parse_slot_settings
+from .workerauth import WorkerAuthSettings, parse_settings as parse_worker_auth
+from .verification import Settings as VerificationSettings, parse_settings as parse_verification
+from .verification import APPROVAL_RANGE as _APPROVAL_RANGE, TIMEOUT_RANGE as _TIMEOUT_RANGE
 
 log = logging.getLogger("llm_gateway.config")
 
@@ -53,6 +59,23 @@ class ModelSpec:
     # without it raw API callers get CoT inlined into content with reasoning_tokens=0.
     # Explicit client kwargs (thinking OR enable_thinking) are never clobbered.
     thinking_default: bool = False
+    # v0.5.14 per-model replacement timing, from the model TOML's [gateway] section; None =
+    # the gateway-wide value. A model that boots for hours (the medium tier, READY_TIMEOUT_S
+    # 10800) needs a longer readiness deadline and renewal lead than the rest of its group,
+    # without changing anyone else's. Never applied to course-101 (WorkerRegistry._timing_spec).
+    cold_start_max_seconds: int | None = None
+    replacement_lead_seconds: int | None = None
+    verification_timeout_seconds: int | None = None
+    verification_approval_seconds: int | None = None
+    # B2.2 (docs/B2_PRIORITY.md section 1): the generation routes open to free-scheme accounts
+    # on this model, from the model TOML's [gateway] scheme_routes; empty = closed to the
+    # scheme. A property of the model's engine image (docs/B2_ENGINE_CONTRACT.md 3.1/3.2).
+    scheme_routes: tuple = ()
+    # v0.9.2: may a 1 x 8-GPU launch of this model fall back to the launcher's 2 x 4 split when no
+    # whole node is free? [gateway] split_launch = false keeps it single-node: the submit is then
+    # refused (enforce) or queued rather than launched in a shape never validated for the model
+    # (glm-5.3 has only ever run on one node; Package A, 2026-12-14).
+    split_launch: bool = True
 
 
 @dataclass(frozen=True)
@@ -87,6 +110,11 @@ class GroupSpec:
                                        #             group's models on shared GPUs
                                        # "separate" = one job per model
     max_monthly_tokens: int = 0        # 0 = unlimited
+    # [group] serving_locked = true: the centre manages this group's [serving] section,
+    # model overrides and HF token; its own owners and admins get 403 on those writes
+    # (superadmin still may). For consumer groups that only route to another group's
+    # workers and must not be able to add bootable models.
+    serving_locked: bool = False
     toml_path: Path | None = None
     # v3: per-model backend argument overrides (group TOML [serving.model_overrides.<model>])
     # Keys are served_model_name; values are dicts of backend_arg → value.
@@ -164,6 +192,19 @@ class GroupSpec:
     # TOML (which consumer groups on SCHEDULER_QUEUE would then over-request and get
     # rejected by PBS with no gateway guard).
     walltime_overrides: dict[str, str] = field(default_factory=dict)
+    # v0.4.0 per-group submit identity. "admin" (default) = today's behaviour: jobs are
+    # submitted as the gateway's own cluster account. "identity" = this group's jobs are
+    # submitted and cancelled as `ssh_user` with `ssh_key`, a key the cluster pins to ONE
+    # forced command (scripts/cluster/llmgw-submit-shell) bound to this group, account,
+    # project and model list. Validated at parse (see _validate_identity_group).
+    submit_mode: str = "admin"
+    # Gateway-side copy of this group's worker registration secret (0600). A worker
+    # registering with it is bound to THIS group; "" = <ssh_key>.regsecret.
+    registration_secret_file: str = ""
+
+    @property
+    def uses_identity(self) -> bool:
+        return self.submit_mode == "identity"
 
     def effective_queue(self, served_name: str) -> str:
         """The queue a model actually submits to: its per-model override if set,
@@ -183,9 +224,15 @@ class GatewayConfig:
     # exits. Set reuse_port=false only for a single-instance dev box.
     reuse_port: bool = True
     graceful_shutdown_seconds: int = 300
+    # Handover readiness (docs/HANDOVER_READINESS.md): a successor listens only after its
+    # startup, and while another instance serves the port it also waits for its priority
+    # history: auto = when readiness is in force (enforce with models, or the scheme), always,
+    # never. llm-gateway-ctl bounds the wait and reads <instance_status_dir>/<instance>.json.
+    handover_wait: str = "auto"
+    instance_status_dir: str = "~/.config/llm-gateway/instances"
 
     # -- cluster (SSH ControlMaster target) --------------------------------
-    cluster_user: str = "CLUSTER_USER"
+    cluster_user: str = "svc-llmgw"
     cluster_host: str = "HEAD_NODE_IP"   # HEAD_NODE (head moved off .4 2026-08-20)
     cluster_ssh_port: int = 22
     cluster_llm_gateway_home: str = "/home/CLUSTER_USER/llm-gateway"
@@ -197,6 +244,14 @@ class GatewayConfig:
     # ssh.ensure_alive() self-heals if the connection drops). Avoids needing
     # a keepalive cron when traffic gaps exceed the previous 30m window.
     ssh_persist: str = "yes"
+    # v0.3.65 ([cluster] ssh_config_file): when set, every ssh the gateway runs gets
+    # `-F <file>`, so ssh reads ONLY that file, not /etc/ssh/ssh_config and its
+    # Includes. Needed where the gateway's sandbox (a user unit with ProtectSystem=
+    # strict runs in a user namespace mapping only the user's uid) makes root-owned
+    # system files look owned by nobody: OpenSSH 10.2 then refuses
+    # /etc/ssh/ssh_config.d/*.conf and exits 255 before connecting (STANDBY_HOST standby
+    # after the 2026-10-02 Ubuntu 26.04.1 upgrade). Empty = ssh's normal config.
+    ssh_config_file: str = ""
 
     # -- model discovery ---------------------------------------------------
     models_dir: Path = Path(__file__).resolve().parent.parent.parent / "models"
@@ -225,7 +280,7 @@ class GatewayConfig:
     # -- timeouts ----------------------------------------------------------
     cold_start_max_seconds: int = 1500       # how long we wait for a worker to become ready
     # Largest multipart upload the audio route accepts (POST /v1/audio/transcriptions);
-    # held in memory per request, so size it against GATEWAY_HOST's RAM. The MERaLiON sidecar's
+    # held in memory per request, so size it against gateway-a's RAM. The MERaLiON sidecar's
     # own cap is 512 MB. Over the limit -> 413. [gateway] audio_max_upload_mb.
     audio_max_upload_mb: int = 200
     # v0.3.40 admission control: before a cold-boot submit, check the project's GPU cap,
@@ -235,6 +290,25 @@ class GatewayConfig:
     # A submitted job still queued after this many seconds is qdel'd and the boot fails
     # (503): the caller has timed out anyway, and a queued worker is worse than none.
     boot_start_deadline_seconds: int = 300
+    # v0.3.60 per-group opt-out ([gateway] admission_opt_out_groups = ["course-101"]): an
+    # opted-out group is never REFUSED by enforce (its would-be refusals are logged and
+    # counted, as in warn), and the background queued-boot sweep never cancels its jobs.
+    # The request-path deadline it has always had (v0.3.40) still applies.
+    admission_opt_out_groups: tuple = ()
+    # v0.3.64 request priority ([priority] section; see priority.py). Absent = off.
+    priority: PrioritySettings = field(default_factory=PrioritySettings)
+    # Phase B (B1) free scheme ([scheme] section; scheme.py). Absent = disabled: every
+    # lgu_ token refused, no store reads, no portal registration.
+    scheme: SchemeSettings = field(default_factory=SchemeSettings)
+    # Phase B (B2.1): account-wide concurrency slots for scheme accounts ([scheme] concurrency)
+    slots: SlotSettings = field(default_factory=SlotSettings)
+    # Phase B (B3): served name -> reasons its effective launch would persist content
+    # (content_guard.violations); free-scheme requests to these models are refused.
+    scheme_content_violations: dict = field(default_factory=dict)
+    # Phase B (B2a) per-job worker keys ([worker_auth]; workerauth.py). Absent = no keyed
+    # launches; keyed workers already running are still served (if secret_file is set).
+    worker_auth: WorkerAuthSettings = field(default_factory=WorkerAuthSettings)
+    replacement_verification: VerificationSettings = field(default_factory=VerificationSettings)
     registry_cache_seconds: int = 5          # cache TTL for ssh-cat'd registry
     # Hot-reload poll for models/*.toml + groups/*.toml (Phase 0). 0 = off.
     # Fingerprint compare only; a full parse happens only when a file moved.
@@ -242,6 +316,12 @@ class GatewayConfig:
     # Phase 1: Postgres mirror DSN (postgresql://user:pass@host:port/db). Empty = disabled.
     postgres_dsn: str = ""
     postgres_queue_max: int = 10_000
+    # Token-sync repair (2026-11): the token reconciler (token_reconcile.py). "off" | "observe"
+    # (read-only report, the default) | "on". "on" also needs token_audit_since (an ISO-8601
+    # instant in the past): audit lines from then on are delivered; earlier lines are the
+    # historical backlog, delivered only by `gateway-admin pg-audit-reconcile`.
+    postgres_token_reconcile: str = "observe"
+    postgres_token_audit_since: str = ""
     # Phase 2: submit leases. "off" = markers only; "shadow" = markers authoritative,
     # leases taken alongside and disagreements counted (default when a DSN is set);
     # "enforce" = leases authoritative, markers still written for old-gateway compat.
@@ -249,12 +329,15 @@ class GatewayConfig:
     # Phase 2: worker self-registration. Workers POST their registry record to
     # /v1/workers/register with the secret in this file (never in the PBS env —
     # qstat -f shows Variable_List to other users; a file path is safe).
-    # registry_mode: "off" = shared storage scrape only; "shadow" = scrape authoritative,
+    # registry_mode: "off" = file scrape only; "shadow" = scrape authoritative,
     # self-registered rows compared and disagreements counted; "enforce" = the
     # DB is the registry, scrape only as fallback.
     worker_registration_secret_file: str = ""
     registry_mode: str = "shadow"
     registration_url: str = ""          # what the worker POSTs to, e.g. https://<gateway-host>:8443/v1/workers/register
+    # v0.4.2 portal foundation: where the read-only portal keeps its browser sessions
+    # (SQLite, 0600). "" = ~/.config/llm-gateway/portal-sessions.db.
+    portal_sessions_db: str = ""
     keepalive_interval_seconds: int = 5      # SSE keepalive cadence
     upstream_request_timeout: int = 600      # httpx total timeout per upstream request
 
@@ -282,7 +365,7 @@ class GatewayConfig:
     passive: bool = False
 
     # -- gateway identity (used for cross-gateway submission deduplication) -
-    # Persists into the shared shared storage submission-marker so other gateways can
+    # Persists into the shared submission-marker so other gateways can
     # tell which one owns an in-flight submit. Auto-derived from hostname+pid
     # if unset in TOML.
     gateway_id: str = ""
@@ -415,6 +498,28 @@ class GatewayConfig:
         self.groups = new
         self._validate_group_sharing()
         self._groups_fp = self._dir_fingerprint(self.groups_dir)
+        self.recompute_content_guard()
+
+    def recompute_content_guard(self) -> None:
+        """B3: which scheme-open models would persist content as launched now. Runs at the
+        end of every groups load -- startup, hot reload (a models change reloads groups too)
+        and admin group edits -- and when a launch file it read changes (reload_if_changed),
+        so a change that makes a model reachable or unsafe is seen at once. Never raises: a
+        guard failure marks every scheme-open model unsafe."""
+        from . import content_guard
+        try:
+            self._content_guard_fp = content_guard.fingerprint(self)
+            found = content_guard.violations(self)
+        except Exception as e:
+            self._content_guard_fp = None
+            log.error("[config] content guard failed (%s); every scheme-open model is refused to the scheme", e)
+            found = {m: [f"content guard failed: {type(e).__name__}"]
+                     for m, s in self.models.items() if getattr(s, "scheme_routes", ())}
+        for m, why in sorted(found.items()):
+            if self.scheme_content_violations.get(m) != why:
+                log.error("[config] scheme access to %s REFUSED: its launch would persist content: %s",
+                          m, "; ".join(why))
+        self.scheme_content_violations = found
 
     @staticmethod
     def _tier_provider_for(g: "GroupSpec", groups: dict) -> "GroupSpec | None":
@@ -530,6 +635,18 @@ class GatewayConfig:
             summary["groups"] = {"added": sorted(set(self.groups) - before),
                                  "removed": sorted(before - set(self.groups)),
                                  "total": len(self.groups)}
+        if not summary:
+            # B3: a launch file the guard read changed where neither fingerprint looks (a
+            # provider's toml_overrides file in a subdirectory or outside models/)
+            from . import content_guard
+            try:
+                changed = content_guard.fingerprint(self) != getattr(self, "_content_guard_fp", None)
+            except Exception:
+                changed = True
+            if changed:
+                self.recompute_content_guard()
+                summary["content_guard"] = {"reason": "launch file changed",
+                                            "unsafe": sorted(self.scheme_content_violations)}
         if summary:
             diff = self._alias_diff(aliases_before, self._alias_map())
             if diff:
@@ -586,6 +703,15 @@ class GatewayConfig:
                           f"not consented by {target} (missing shared_with); ignored")
                     continue
 
+    def identity_groups(self) -> dict:
+        """v0.4.0: groups that submit as their own cluster account (name -> GroupSpec)."""
+        return {n: g for n, g in (self.groups or {}).items() if getattr(g, "uses_identity", False)}
+
+    def identity_accounts(self) -> list[str]:
+        """Cluster accounts other than the gateway's own whose jobs the gateway owns
+        (sorted, de-duplicated). Empty = no identity group = v0.3.66 behaviour."""
+        return sorted({g.ssh_user for g in self.identity_groups().values()})
+
     def shared_worker_groups(self, group: str | None) -> set[str]:
         """The set of group labels whose workers `group` may use: itself plus any
         consented `shares_workers_with` partners (directional, one hop, validated)."""
@@ -632,6 +758,8 @@ def _parse_model_toml(path: Path) -> ModelSpec:
                     raw.get("backend_args", {}).get("reasoning_effort_default", ""))
     # thinking_default: [model] only (D3, 2026-08-16). bool — absent = False.
     th_default = raw.get("model", {}).get("thinking_default", False)
+    timing = _model_timing_overrides(raw.get("gateway", {}))
+    scheme_routes = _scheme_routes(raw.get("gateway", {}))
     return ModelSpec(
         name=name,
         served_name=served,
@@ -642,7 +770,54 @@ def _parse_model_toml(path: Path) -> ModelSpec:
         backend_name=backend_name,
         reasoning_effort_default=str(re_default or ""),
         thinking_default=bool(th_default),
+        scheme_routes=scheme_routes,
+        split_launch=_split_launch(raw.get("gateway", {})),
+        **timing,
     )
+
+
+# [gateway] key -> inclusive bounds (seconds). An out-of-range or non-integer value makes the
+# TOML invalid, and load_models keeps the previously loaded version of that model.
+_MODEL_TIMING_BOUNDS = {
+    "cold_start_max_seconds": (60, 86400),
+    "replacement_lead_seconds": (60, 7 * 86400),
+    "verification_timeout_seconds": _TIMEOUT_RANGE,
+    "verification_approval_seconds": _APPROVAL_RANGE,
+}
+
+
+def _split_launch(gw: dict) -> bool:
+    v = gw.get("split_launch", True)
+    if type(v) is not bool:
+        raise ValueError(f"[gateway] split_launch must be true or false (got {v!r})")
+    return v
+
+
+def _model_timing_overrides(gw: dict) -> dict:
+    out = {}
+    for key, (lo, hi) in _MODEL_TIMING_BOUNDS.items():
+        if key not in gw:
+            continue
+        v = gw[key]
+        if type(v) is not int or not lo <= v <= hi:
+            raise ValueError(f"[gateway] {key} must be an integer {lo}..{hi} (got {v!r})")
+        out[key] = v
+    return out
+
+
+# B2.2: generation routes a model may open to the free scheme. Anything else in the list makes
+# the TOML invalid (load_models keeps the previously loaded version): a typo never opens or
+# silently drops a route.
+SCHEME_ROUTE_NAMES = ("v1/chat/completions", "v1/completions", "v1/responses", "v1/messages", "v1/embeddings")
+
+
+def _scheme_routes(gw: dict) -> tuple:
+    v = gw.get("scheme_routes")
+    if v is None:
+        return ()
+    if not isinstance(v, list) or not all(isinstance(x, str) and x in SCHEME_ROUTE_NAMES for x in v):
+        raise ValueError(f"[gateway] scheme_routes must be a list drawn from {list(SCHEME_ROUTE_NAMES)} (got {v!r})")
+    return tuple(dict.fromkeys(v))
 
 
 def _parse_group_toml(path: Path, cfg: "GatewayConfig") -> GroupSpec:
@@ -888,12 +1063,30 @@ def _parse_group_toml(path: Path, cfg: "GatewayConfig") -> GroupSpec:
                 continue
             toml_overrides[mname] = str(resolved)
 
+    submit_mode = str(c.get("submit_mode", "admin") or "admin")
+    reg_secret = ""
+    if submit_mode == "identity":
+        reg_secret = _validate_identity_group(
+            name, cfg, ssh_user=str(c.get("ssh_user", "") or ""), ssh_key=ssh_key, placement=placement,
+            model_overrides=model_overrides, toml_overrides=toml_overrides,
+            hf_token_file=str(c.get("hf_token_file", "") or ""), queue_overrides=queue_overrides,
+            reg_secret=str(c.get("registration_secret_file", "") or ""), models_for_check=known)
+    elif submit_mode != "admin":
+        raise ValueError(f"[cluster] submit_mode must be \"admin\" or \"identity\" (got {submit_mode!r})")
+    elif ssh_key:
+        # A group switched back to "admin" keeps registering its outstanding identity
+        # workers with its own secret until they end (review of 725fbdc, finding 4).
+        reg_secret = (str(Path(str(c.get("registration_secret_file"))).expanduser())
+                      if c.get("registration_secret_file") else ssh_key + ".regsecret")
+
     return GroupSpec(
         name=name,
         pbs_project=pbs_project,
         queue=queue,
         ssh_user=c.get("ssh_user", ""),
         ssh_key=ssh_key,
+        submit_mode=submit_mode,
+        registration_secret_file=reg_secret,
         models=known,
         perpetual=perpetual,
         crash_reboot=crash_reboot,
@@ -902,6 +1095,7 @@ def _parse_group_toml(path: Path, cfg: "GatewayConfig") -> GroupSpec:
         walltime=walltime,
         placement=placement,
         max_monthly_tokens=int(g.get("max_monthly_tokens", 0)),
+        serving_locked=_serving_locked(name, g),
         toml_path=path.resolve(),
         model_overrides=model_overrides,
         hf_token_file=c.get("hf_token_file", ""),
@@ -917,6 +1111,64 @@ def _parse_group_toml(path: Path, cfg: "GatewayConfig") -> GroupSpec:
         tier_provider=tier_provider,
         tier_refs=tier_refs,
     )
+
+
+_ACCOUNT_RE = re.compile(r"^[a-z_][a-z0-9._-]{0,31}$")
+
+
+def _validate_identity_group(name: str, cfg: "GatewayConfig", *, ssh_user: str, ssh_key: str,
+                             placement: str, model_overrides: dict, toml_overrides: dict,
+                             hf_token_file: str, queue_overrides: dict, reg_secret: str,
+                             models_for_check: tuple = ()) -> str:
+    """v0.4.0: a group that submits as its own cluster account. Anything this release
+    cannot carry through the forced command is refused at parse (the group is then
+    skipped, or its previous valid spec kept) rather than silently submitted as the
+    gateway's account. Returns the resolved registration-secret path."""
+    def bad(why: str):
+        raise ValueError(f"submit_mode = \"identity\": {why}")
+    if not _ACCOUNT_RE.match(ssh_user):
+        bad(f"[cluster] ssh_user {ssh_user!r} is not a valid account name")
+    if ssh_user == cfg.cluster_user:
+        bad(f"[cluster] ssh_user is the gateway's own account ({ssh_user}); that is submit_mode \"admin\"")
+    if not ssh_key:
+        bad("[cluster] ssh_key is required")
+    if not Path(ssh_key).is_file() or not Path(ssh_key + ".pub").is_file():
+        bad(f"[cluster] ssh_key {ssh_key} (and {ssh_key}.pub) must exist on this gateway host")
+    if placement != "separate":
+        bad("placement must be \"separate\" (cohost jobs are not supported for identity groups yet)")
+    # Its workers exist only as self-registered Postgres rows (they cannot write the shared storage
+    # registry): without the DB, a registry read of it and worker registration this
+    # gateway could neither see, route to nor adopt them.
+    if not getattr(cfg, "postgres_dsn", ""):
+        bad("[postgres] dsn is required (identity workers register in Postgres only)")
+    if getattr(cfg, "registry_mode", "off") not in ("shadow", "enforce"):
+        bad("[postgres] registry_mode must be \"shadow\" or \"enforce\" (identity workers are read from Postgres)")
+    if not getattr(cfg, "worker_registration_secret_file", "") or not getattr(cfg, "registration_url", ""):
+        bad("[gateway] worker_registration_secret_file and registration_url are required")
+    # v0.4.0 (review of 725fbdc): an identity worker enforces a per-job API key, which only
+    # the single-node SGLang launch path carries (sglang.sh); anything else is refused here
+    # rather than booted without it.
+    for m in models_for_check:
+        spec = cfg.models.get(m)
+        if spec is None:
+            continue
+        if (spec.backend_name or "") != "sglang" or (spec.model_type or "text") != "text":
+            bad(f"model {m!r}: identity groups serve single-node SGLang text models only "
+                f"(backend {spec.backend_name!r}, type {spec.model_type!r})")
+        try:
+            nodes = int((tomllib.loads(Path(spec.toml_path).read_text()).get("pbs") or {}).get("nodes", 1) or 1)
+        except (OSError, ValueError, tomllib.TOMLDecodeError):
+            nodes = 0
+        if nodes != 1:
+            bad(f"model {m!r}: identity groups serve single-node models only ([pbs] nodes = {nodes})")
+    for label, val in (("[serving.model_overrides]", model_overrides),
+                       ("[serving.toml_overrides]", toml_overrides),
+                       ("[serving.queue_overrides]", queue_overrides),
+                       ("[cluster] hf_token_file", hf_token_file)):
+        if val:
+            bad(f"{label} is not supported for identity groups yet (the forced command "
+                f"launches the model TOML as shipped)")
+    return str(Path(reg_secret).expanduser()) if reg_secret else ssh_key + ".regsecret"
 
 
 def perpetual_coupling_warnings(g: "GroupSpec", serving: dict) -> list[str]:
@@ -957,6 +1209,41 @@ def perpetual_coupling_warnings(g: "GroupSpec", serving: dict) -> list[str]:
     return warnings
 
 
+# [serving] keys update_group_serving() writes itself; every other key in the file is carried.
+_SERVING_WRITER_KEYS = frozenset({
+    "models", "perpetual", "placement", "idle_timeout_minutes", "walltime", "shared_with",
+    "shares_workers_with", "aliases", "queue_overrides", "walltime_overrides", "model_overrides"})
+
+
+def _aliases_to_write(g: "GroupSpec", raw: dict, serving: dict) -> dict:
+    """The [serving.aliases] table to write. Not edited: the file's own table, so `tier:`
+    references stay references and aliases derived from routed_tiers are not frozen into
+    concrete ones. Edited: the caller's table, minus entries that only echo a derived alias,
+    and with an unchanged `tier:` alias written back as the reference."""
+    raw_al = raw.get("aliases", {})
+    raw_al = {str(k): str(v) for k, v in raw_al.items()} if isinstance(raw_al, dict) else {}
+    if "aliases" not in serving:
+        return raw_al
+    derived = set(g.routed_tiers.values()) - set(raw_al)
+    out = {}
+    for ak, tgt in dict(serving["aliases"]).items():
+        if ak in derived and tgt == g.aliases.get(ak):
+            continue
+        if ak in g.tier_refs and tgt == g.aliases.get(ak) and ak in raw_al:
+            tgt = raw_al[ak]
+        out[ak] = tgt
+    return out
+
+
+def _serving_locked(name: str, g: dict) -> bool:
+    """[group] serving_locked. Anything other than a TOML boolean locks (fail closed)."""
+    v = g.get("serving_locked", False)
+    if isinstance(v, bool):
+        return v
+    log.warning(f"[config] group {name}: serving_locked = {v!r} is not a boolean; treating the group as locked")
+    return True
+
+
 def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "GroupSpec":
     """Rewrite the [serving] section of a group's TOML and hot-reload groups.
 
@@ -971,6 +1258,13 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
     g = cfg.groups.get(name)
     if g is None or g.toml_path is None:
         raise KeyError(f"unknown group {name!r}")
+    # The file's own [serving] table. Keys this writer does not manage (routed_models,
+    # routed_tiers, tiers, tier_provider, toml_overrides, crash_reboot,
+    # max_workers_per_model, anything newer) are carried through from it unchanged:
+    # the splice below replaces the whole section, so a key not re-emitted is deleted.
+    raw = tomllib.loads(g.toml_path.read_text()).get("serving", {})
+    raw_routed = [m for m in raw.get("routed_models", []) if isinstance(m, str)] \
+        if isinstance(raw.get("routed_models", []), list) else []
 
     merged = {
         "models": list(serving.get("models", g.models)),
@@ -979,7 +1273,7 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
         "idle_timeout_minutes": int(serving.get("idle_timeout_minutes",
                                                 g.idle_timeout_minutes)),
         "walltime": serving.get("walltime", g.walltime),
-        "aliases": dict(serving.get("aliases", g.aliases)),
+        "aliases": _aliases_to_write(g, raw, serving),
         "shared_with": list(serving.get("shared_with", g.shared_with)),
         "shares_workers_with": list(serving.get("shares_workers_with",
                                                 g.shares_workers_with)),
@@ -1010,15 +1304,15 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
         raise ValueError(f"perpetual model(s) not in group models: {bad_perp}")
     # Alias guards mirror _parse_group_toml (no-shadow, target known+in-group,
     # no-chain). Empty target "" is reserved and kept.
-    for ak, tgt in merged["aliases"].items():
+    for ak, tgt in (merged["aliases"].items() if "aliases" in serving else ()):
         tgt = (tgt or "").strip()
-        if tgt == "":
+        if tgt == "" or tgt.startswith("tier:"):
             continue
         if ak in cfg.models:
             raise ValueError(f"alias {ak!r} shadows a served name")
         if tgt not in cfg.models:
             raise ValueError(f"alias {ak!r} -> {tgt!r}: unknown model")
-        if tgt not in merged["models"]:
+        if tgt not in merged["models"] and tgt not in raw_routed:
             raise ValueError(f"alias {ak!r} -> {tgt!r}: not in group models")
     # v5: per-model queue override — same guard shape as perpetual ⊆ models.
     bad_qo_name = [m for m in merged["queue_overrides"] if m not in merged["models"]]
@@ -1052,6 +1346,8 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
                 f"{cfg.allowed_queues[eff_q]['max_walltime']}")
 
     def _lit(v) -> str:
+        if isinstance(v, bool):               # before int: str(True) is not TOML
+            return "true" if v else "false"
         if isinstance(v, list):
             return "[" + ", ".join(json.dumps(x) for x in v) + "]"
         if isinstance(v, dict):
@@ -1071,6 +1367,10 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
     if merged["shares_workers_with"]:
         section.append(
             f"shares_workers_with = {_lit(list(merged['shares_workers_with']))}")
+    carried = {k: v for k, v in raw.items() if k not in _SERVING_WRITER_KEYS}
+    for k, v in carried.items():              # plain values first: they must precede any sub-table
+        if not isinstance(v, dict):
+            section.append(f"{k} = {_lit(v)}")
     if merged["aliases"]:
         # emit a [serving.aliases] sub-table so tomllib round-trips a dict
         section_aliases = ["[serving.aliases]"]
@@ -1105,6 +1405,17 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
         section.append(f"[serving.model_overrides.{json.dumps(str(_mname))}]")
         for _k, _v in _ov.items():
             section.append(f"{_k} = {_lit(_v)}")
+    def _table(path: str, d: dict) -> None:
+        section.append(f"[{path}]")
+        for k, v in d.items():
+            if not isinstance(v, dict):
+                section.append(f"{json.dumps(str(k))} = {_lit(v)}")
+        for k, v in d.items():
+            if isinstance(v, dict):
+                _table(f"{path}.{json.dumps(str(k))}", v)
+    for k, v in carried.items():
+        if isinstance(v, dict):
+            _table(f"serving.{k}", v)
     section_text = "\n".join(section) + "\n"
 
     # Splice: replace the existing [serving] section INCLUDING any [serving.*]
@@ -1119,6 +1430,13 @@ def update_group_serving(cfg: "GatewayConfig", name: str, serving: dict) -> "Gro
         text = text[: m.start()] + section_text + text[m.end():]
     else:
         text = text.rstrip("\n") + "\n\n" + section_text
+    try:                                      # never replace the group file with text that does not parse
+        new_serving = tomllib.loads(text).get("serving", {})
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"refusing to write {g.toml_path.name}: the edited file would not parse ({e})")
+    lost = [k for k in carried if new_serving.get(k) != raw[k]]
+    if lost:
+        raise ValueError(f"refusing to write {g.toml_path.name}: unmanaged serving key(s) {lost} would change")
     tmp = g.toml_path.with_suffix(".toml.tmp")
     tmp.write_text(text)
     tmp.replace(g.toml_path)
@@ -1547,6 +1865,11 @@ def _apply(cfg: GatewayConfig, raw: dict) -> None:
     cfg.bind_port = int(g.get("bind_port", cfg.bind_port))
     cfg.reuse_port = bool(g.get("reuse_port", cfg.reuse_port))
     cfg.graceful_shutdown_seconds = max(0, int(g.get("graceful_shutdown_seconds", cfg.graceful_shutdown_seconds)))
+    cfg.handover_wait = str(g.get("handover_wait", cfg.handover_wait)).strip().lower()
+    if cfg.handover_wait not in ("auto", "always", "never"):
+        log.warning(f"[config] handover_wait {cfg.handover_wait!r} unknown; using auto")
+        cfg.handover_wait = "auto"
+    cfg.instance_status_dir = str(g.get("instance_status_dir", cfg.instance_status_dir))
     cfg.passive = bool(g.get("passive", cfg.passive))
     cfg.cold_start_max_seconds = int(g.get("cold_start_max_seconds", cfg.cold_start_max_seconds))
     cfg.audio_max_upload_mb = max(1, int(g.get("audio_max_upload_mb", cfg.audio_max_upload_mb)))
@@ -1555,6 +1878,18 @@ def _apply(cfg: GatewayConfig, raw: dict) -> None:
         log.warning(f"[config] admission_control {cfg.admission_control!r} unknown; using warn")
         cfg.admission_control = "warn"
     cfg.boot_start_deadline_seconds = max(0, int(g.get("boot_start_deadline_seconds", cfg.boot_start_deadline_seconds)))
+    _oo = g.get("admission_opt_out_groups", list(cfg.admission_opt_out_groups))
+    if isinstance(_oo, str):
+        _oo = [_oo]
+    if not isinstance(_oo, list) or not all(isinstance(x, str) and x.strip() for x in _oo):
+        log.warning("[config] admission_opt_out_groups must be a list of group names; ignored")
+        _oo = []
+    cfg.admission_opt_out_groups = tuple(sorted({x.strip() for x in _oo}))
+    cfg.priority = parse_settings(raw.get("priority"))
+    cfg.scheme = parse_scheme_settings(raw.get("scheme"))
+    cfg.slots = parse_slot_settings(raw.get("scheme"))
+    cfg.worker_auth = parse_worker_auth(raw.get("worker_auth"))
+    cfg.replacement_verification = parse_verification(raw.get("replacement_verification"))
     _peers = g.get("peer_health_urls", cfg.peer_health_urls)
     cfg.peer_health_urls = [str(u).strip() for u in (_peers if isinstance(_peers, list) else [_peers]) if str(u).strip()]
     cfg.registry_cache_seconds = int(g.get("registry_cache_seconds", cfg.registry_cache_seconds))
@@ -1562,6 +1897,10 @@ def _apply(cfg: GatewayConfig, raw: dict) -> None:
     pg = raw.get("postgres", {})
     cfg.postgres_dsn = str(pg.get("dsn", cfg.postgres_dsn) or "")
     cfg.postgres_queue_max = int(pg.get("queue_max", cfg.postgres_queue_max))
+    cfg.postgres_token_reconcile = str(pg.get("token_reconcile", cfg.postgres_token_reconcile) or "observe").strip().lower()
+    if cfg.postgres_token_reconcile not in ("off", "observe", "on"):
+        raise ValueError('[postgres] token_reconcile must be "off", "observe" or "on"')
+    cfg.postgres_token_audit_since = str(pg.get("token_audit_since", cfg.postgres_token_audit_since) or "").strip()
     cfg.registry_mode = str(pg.get("registry_mode", cfg.registry_mode)).strip().lower()
     if cfg.registry_mode not in ("off", "shadow", "enforce"):
         log.warning(f"[config] registry_mode {cfg.registry_mode!r} unknown; using shadow")
@@ -1576,6 +1915,7 @@ def _apply(cfg: GatewayConfig, raw: dict) -> None:
     cfg.forward_port_high = int(g.get("forward_port_high", cfg.forward_port_high))
     cfg.worker_registration_secret_file = str(g.get("worker_registration_secret_file", cfg.worker_registration_secret_file) or "")
     cfg.registration_url = str(g.get("registration_url", cfg.registration_url) or "")
+    cfg.portal_sessions_db = str(g.get("portal_sessions_db", cfg.portal_sessions_db) or "")
     if "gateway_id" in g:
         cfg.gateway_id = str(g["gateway_id"])
     cfg.replacement_check_interval_seconds = int(
@@ -1595,6 +1935,7 @@ def _apply(cfg: GatewayConfig, raw: dict) -> None:
     cfg.cluster_registry_dir = c.get("registry_dir", cfg.cluster_registry_dir)
     cfg.ssh_master_path = c.get("ssh_master_path", cfg.ssh_master_path)
     cfg.ssh_persist = c.get("ssh_persist", cfg.ssh_persist)
+    cfg.ssh_config_file = os.path.expanduser(str(c.get("ssh_config_file", cfg.ssh_config_file) or "").strip())
 
     m = raw.get("models", {})
     if "dir" in m:

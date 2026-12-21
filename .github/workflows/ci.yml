@@ -1,14 +1,40 @@
 # CI: runs the gateway test suite on every push/PR.
 # cluster: tests mock SSH and use a fake usage DB.
+#
+# Actions minutes (2026-10-26, after October's allowance ran out on branch pushes):
+#   - Release candidates: run this workflow by hand on the candidate branch
+#     (Actions > ci > Run workflow, or `gh workflow run ci --ref <branch>`). A manual
+#     run always runs all five jobs on the branch head, the exact candidate commit.
+#   - Pull requests and pushes to master run all five jobs, except when every changed
+#     file is documentation (docs/** or *.md), or when this exact commit already passed
+#     all five jobs in an earlier run (e.g. the candidate run before master and the tag
+#     moved to it). Then only lint-and-validate runs: shell syntax, model TOMLs,
+#     sensitive files and version checks, and the tag check on tags.
+#   - Tags (v*) follow the same rule, so a validated candidate's tag costs one job.
+#   - Other branch pushes do not run CI: open a pull request or run it by hand.
+#   - A newer push to master or a pull request cancels the older run there; manual
+#     and tag runs are never cancelled.
 name: ci
 on:
   push:
-    branches: ["**"]
+    branches: [master]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read          # the plan step looks up earlier runs of the same commit
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/master') }}
 
 jobs:
   test:
+    needs: lint-and-validate
+    if: needs.lint-and-validate.outputs.runtime == 'true'
+    timeout-minutes: 30     # a hung test fails the job instead of using the 360-minute default
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -16,6 +42,10 @@ jobs:
         python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          # full history and tags: a test compares the unkeyed SGLang launch with the
+          # v0.5.0 release's (B2a must not change it; course-101 shares that launcher)
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -29,7 +59,13 @@ jobs:
         run: python -m pytest -q tests
 
   test-postgres:
-    # Phase 1: the DB layer + end-to-end mirror tests against a real Postgres 16.
+    # Phase 1: the DB layer + end-to-end mirror tests, and (2026-09-25) the lease
+    # and self-registration tests, against a real, disposable Postgres 16. These
+    # TRUNCATE tables: the tests refuse any non-loopback host, and nothing here
+    # knows any real database's address or credentials.
+    needs: lint-and-validate
+    if: needs.lint-and-validate.outputs.runtime == 'true'
+    timeout-minutes: 15     # a hung test fails the job instead of using the 360-minute default
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -52,16 +88,60 @@ jobs:
         run: |
           python -m pip install -q -r requirements.lock
           python -m pip install -q -e . --no-deps
-      - name: DB tests
+      - name: DB, lease and registration tests (none may skip)
         working-directory: gateway
         env:
-          LLMGW_TEST_DSN: postgresql://llmgw:ci@127.0.0.1:5432/llmgw
-        run: python -m pytest -q tests/test_db.py
+          # the password stays out of the DSN (pytest prints DSNs on failure)
+          LLMGW_TEST_DSN: postgresql://llmgw@127.0.0.1:5432/llmgw
+          PGPASSWORD: ci
+          LLMGW_TEST_DB_DISPOSABLE: "1"       # the service container above, destroyed after the job
+        run: |
+          set -o pipefail
+          python -m pytest -q -rs tests/test_db.py tests/test_leases.py tests/test_registration.py tests/test_v040_pg.py tests/test_scheme_pg.py tests/test_b2a_pg.py tests/test_b2_slots_pg.py tests/test_b4_crash_charge_pg.py tests/test_b4_runbook_pg.py tests/test_priority_history_pg.py tests/test_scheme_ad_pg.py tests/test_ttft_compare.py 2>&1 | tee "$RUNNER_TEMP/pg.txt"
+          # a skip here means a test silently did not reach the database
+          if grep -qE "[0-9]+ skipped" "$RUNNER_TEMP/pg.txt"; then
+            echo "REFUSED: database tests were skipped; every one must run against the CI Postgres"; exit 1
+          fi
 
   lint-and-validate:
+    # Always runs. Its plan step decides whether the four test jobs run (see the header).
+    timeout-minutes: 10     # a hung test fails the job instead of using the 360-minute default
     runs-on: ubuntu-latest
+    outputs:
+      runtime: ${{ steps.plan.outputs.runtime }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0       # the plan step diffs against the previous or base commit
+      - name: Plan (test suites, or documentation-only / already validated?)
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          runtime=true; why="code changed"
+          if [ "$EVENT" = workflow_dispatch ]; then
+            why="manual run: all jobs"
+          else
+            # This exact commit already passed all five jobs in an earlier run of this workflow.
+            passed_run=$(python3 .github/scripts/previous_ci_pass.py)
+            if [ -n "$passed_run" ]; then
+              runtime=false; why="commit already passed all five named jobs in run $passed_run"
+            fi
+            base="${PR_BASE:-$BEFORE}"
+            if [ "$runtime" = true ] && [ -n "$base" ] && [ "$base" != 0000000000000000000000000000000000000000 ] \
+                && git cat-file -e "$base^{commit}" 2>/dev/null; then
+              changed=$(git diff --name-only "$base" "$GITHUB_SHA")
+              if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qvE '^docs/|\.md$'; then
+                runtime=false; why="documentation-only change"
+              fi
+            fi
+          fi
+          echo "runtime=$runtime" >> "$GITHUB_OUTPUT"
+          echo "test suites: $runtime ($why)" | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"

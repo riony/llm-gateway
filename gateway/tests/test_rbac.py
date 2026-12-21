@@ -108,6 +108,10 @@ tokens_file = "{tokens_file}"
 
     from llm_gateway.config import load as load_config
     cfg = load_config(str(config_toml))
+    cfg.ssh_master_path = str(tmpdir / "ssh-test.sock")
+    cfg.failover_role_file = tmpdir / "role"
+    cfg.portal_sessions_db = str(tmpdir / "portal-sessions.db")
+    cfg.usage_db_path = str(tmpdir / "usage.db")
 
     # Issue tokens
     store = cfg.token_store
@@ -153,7 +157,7 @@ def client(test_env):
     _orig_init = usage_mod.UsageDB.__init__
     def _mock_init(self, path):
         import tempfile as _tf
-        _orig_init(self, Path(_tf.mktemp(suffix=".db")))
+        _orig_init(self, Path(_tf.mktemp(suffix=".db", dir=str(test_env["tmpdir"]))))
     usage_mod.UsageDB.__init__ = _mock_init
 
     # NEVER share a control socket with a real gateway (2026-09-07): OpenSSH's mux
@@ -163,7 +167,16 @@ def client(test_env):
     # master (proved: SSHMaster(user="test", host="localhost") answered
     # `HEAD_NODE`). One guard (empty-qstat != reap) stood between the test
     # reaper and the live registry. Unique socket path + class-level mocks below.
+    # Also redirect failover_role_file and portal_sessions_db into tmpdir before
+    # build_app() so externally collected tests (run without conftest) never touch
+    # ~/.config/llm-gateway/role or ~/.config/llm-gateway/portal-sessions.db.
     cfg.ssh_master_path = str(test_env["tmpdir"] / "ssh-test.sock")
+    if cfg.failover_role_file == Path.home() / ".config" / "llm-gateway" / "role":
+        cfg.failover_role_file = test_env["tmpdir"] / "role"
+    if not getattr(cfg, "portal_sessions_db", ""):
+        cfg.portal_sessions_db = str(test_env["tmpdir"] / "portal-sessions.db")
+    if not getattr(cfg, "usage_db_path", ""):
+        cfg.usage_db_path = str(test_env["tmpdir"] / "usage.db")
     app = build_app(cfg)
 
     # Mock SSH start/check to avoid needing a real cluster
@@ -183,6 +196,7 @@ def client(test_env):
     with patch("llm_gateway.ssh.SSHMaster.start", mock_start), \
          patch("llm_gateway.ssh.SSHMaster.check", mock_check), \
          patch("llm_gateway.ssh.SSHMaster.stop", mock_stop), \
+         patch("llm_gateway.ssh.SSHMaster.ensure_alive", mock_noop), \
          patch("llm_gateway.ssh.SSHMaster.exec_remote", mock_exec), \
          patch("llm_gateway.ssh.SSHMaster.open_forward", mock_noop), \
          patch("llm_gateway.ssh.SSHMaster.cancel_forward", mock_noop):

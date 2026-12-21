@@ -295,7 +295,7 @@ model_type     = "image_gen"            # NEW — "text" | "image_gen" | "video_
 hf_repo        = "black-forest-labs/FLUX.1-schnell"
 parameters_b   = 12
 dtype          = "bf16"
-weights_dir    = "/MODEL_STORE/llm-models/flux-schnell"
+weights_dir    = "/SCRATCH_STORE/llm-models/flux-schnell"
 default_resolution = "1024x1024"        # NEW
 max_batch_size = 4                      # NEW — images per request
 
@@ -350,7 +350,7 @@ Response follows the OpenAI images API format:
 ### B.7 Implementation phases
 
 **Phase 1 (1-2 days): SGLang Diffusion — image gen with zero new containers**
-1. Download Flux.1-schnell weights to shared storage (`/MODEL_STORE/llm-models/flux-schnell`)
+1. Download Flux.1-schnell weights to shared storage (`/SCRATCH_STORE/llm-models/flux-schnell`)
 2. Create `models/flux-schnell.toml` with `model_type = "image_gen"`, backend = "sglang"
 3. Test SGLang Diffusion server boot on a single H200 via manual qsub
 4. Add `POST /v1/images/generations` route to `main.py` (routes to `_handle` with model extraction from body)
@@ -452,7 +452,7 @@ until the video is ready. Simpler client code but risks gateway timeout
 | `pbs/_backends/cogvideo.sh` | New backend launcher for CogVideo/LTX | ~250 lines |
 | `worker.pbs` | Backend regex extension | 1 line |
 | Apptainer container | CogVideo SIF | ~1 day |
-| shared storage storage | `/MODEL_STORE/video-output/` for results | filesystem |
+| shared storage storage | `/SCRATCH_STORE/video-output/` for results | filesystem |
 | Usage tracking | New usage type (video seconds generated, not tokens) | ~40 lines |
 | Result cleanup | Cron job to delete old videos (e.g. >7 days) | ~20 lines |
 
@@ -484,7 +484,7 @@ snippet.
 3. Test vLLM-Omni `/v1/videos` endpoint on a single H200 via manual qsub
 4. Add async video API to gateway: `POST /v1/video/generations` + `GET /v1/video/tasks/{id}`
 5. Implement task tracking (SQLite table for video tasks)
-6. Add shared storage storage for video results at `/MODEL_STORE/video-output/`
+6. Add shared storage storage for video results at `/SCRATCH_STORE/video-output/`
 7. Build Gradio video demo app with async polling
 8. End-to-end test — LTX-Video can generate up to 2-min clips, best for demos
 
@@ -524,9 +524,9 @@ docker run -d -p 3000:8080 \
   -e OPENAI_API_KEY=lgw_your_token \
   -e SSL_CERT_FILE=/certs/tls.crt \
   -v ~/.config/llm-gateway/tls.crt:/certs/tls.crt:ro \
-  -v an internal client:/app/backend/data \
-  --name an internal client \
-  ghcr.io/an internal client/an internal client:main
+  -v open-webui:/app/backend/data \
+  --name open-webui \
+  ghcr.io/open-webui/open-webui:main
 ```
 
 ### D.2 Image generation demos
@@ -651,7 +651,7 @@ the gateway.
 |---|----------|---------|
 | Q1 | Use SGLang Diffusion (Flux/SD3) or build a ComfyUI backend first? | SGLang first (zero new containers), ComfyUI later for SDXL |
 | Q2 | Sync vs async API for video gen? | Async (task polling) — video takes minutes |
-| Q3 | Where to store generated videos? | `/MODEL_STORE/video-output/` with 7-day TTL |
+| Q3 | Where to store generated videos? | `/SCRATCH_STORE/video-output/` with 7-day TTL |
 | Q4 | Budget model for image/video gen? | Per-image cost + per-video-second cost (not token-based) |
 | Q5 | Allow image gen on shared 8-GPU nodes or require dedicated? | Shared — image gen uses 1 GPU, others can co-host |
 | Q6 | Open WebUI as the default classroom frontend? | Yes — easiest setup, supports chat + image gen |

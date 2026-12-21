@@ -127,7 +127,7 @@ def test_make_before_break_sequence():
     reg = _reg(ready_after=2)
     order = []
     reg._open_forward = AsyncMock(side_effect=lambda served, w: order.append(("forward", reg._jid(w))))
-    reg.stop_worker = AsyncMock(side_effect=lambda jid: order.append(("stop", jid)) or {"qdel": "ok", "stopped": True})
+    reg.stop_worker = AsyncMock(side_effect=lambda jid, **kw: order.append(("stop", jid)) or {"qdel": "ok", "stopped": True})
     st0, st = _run(_replace_and_finish(reg))
     # submitted as a replacement (ceiling-exempt), returned immediately in phase booting
     reg._submit.assert_awaited_once()
@@ -161,7 +161,8 @@ def test_drain_waits_for_inflight_then_retires():
     st = reg._replacements["90000"]
     assert seen == [2, 1], "stop_worker must wait for in-flight to reach zero"
     assert st["phase"] == "done" and st["inflight_at_retire"] == 0
-    reg.stop_worker.assert_awaited_once_with("90000")
+    reg.stop_worker.assert_awaited_once()
+    assert reg.stop_worker.await_args.args == ("90000",)       # v0.5.3: + progress=st
 
 
 def test_drain_timeout_retires_anyway_and_records_count():
@@ -169,7 +170,8 @@ def test_drain_timeout_retires_anyway_and_records_count():
     reg._inflight["90000"] = 3
     _, st = _run(_replace_and_finish(reg))
     assert st["phase"] == "done" and st["inflight_at_retire"] == 3
-    reg.stop_worker.assert_awaited_once_with("90000")
+    reg.stop_worker.assert_awaited_once()
+    assert reg.stop_worker.await_args.args == ("90000",)       # v0.5.3: + progress=st
 
 
 def test_explicit_drain_timeout_overrides_config():

@@ -54,7 +54,7 @@ def test_mirror_never_overwrites_a_self_registered_row(reg_env, client):
     stale = WorkerInfo(jobid="70001.PBS_SERVER", model="glm-5.2", served_model_name="glm-5.2", host="10.0.0.5", port=30001,
                        state="pending", started_at="", last_activity=None, idle_timeout_minutes=60,
                        walltime_seconds=3600, group="cs101", reg_file="70001.json")
-    client.app.state.pg.upsert_worker(stale, source="mirror")          # the shared storage scrape, lagging
+    client.app.state.pg.upsert_worker(stale, source="mirror")          # the file scrape, lagging
     time.sleep(0.4)
     assert _psql("select source, state from workers where reg_file='70001.json'") == [("self", "ready")]
 
@@ -134,9 +134,32 @@ def test_enforce_is_hybrid_legacy_fs_only_workers_stay_routable(reg_env, client)
     with patch.object(reg.ssh, "exec_remote", AsyncMock(return_value=(0, _fs_chunk(stale_db_view) + _fs_chunk(legacy), ""))):
         c = client.portal.call(functools.partial(reg.refresh, force=True))
     assert c["70001__glm-5.2"].state == "ready", "DB row wins over the shared storage copy of the same key"
-    assert "59192__qwen3-4b" in c and c["59192__qwen3-4b"].group == "course-101", "shared storage-only worker still routable"
+    assert "59192__qwen3-4b" in c and c["59192__qwen3-4b"].group == "course-101", "file-only worker still routable"
     assert reg.registry_stats["hybrid_fs"] == 1
-    # SSH blip in enforce: DB rows + last-known shared storage-only keys, nothing vanishes
+    # SSH blip in enforce: DB rows + last-known file-only keys, nothing vanishes
     with patch.object(reg.ssh, "exec_remote", AsyncMock(return_value=(255, "", "ssh: connect failed"))):
         c2 = client.portal.call(functools.partial(reg.refresh, force=True))
     assert "70001__glm-5.2" in c2 and "59192__qwen3-4b" in c2
+
+
+def test_the_priority_flag_survives_registration_and_the_db_read(reg_env, client):
+    """v0.3.62 review (a700086): a worker launched with priority scheduling registers
+    priority_scheduling; registration -> workers row (schema v5) -> the registry's DB
+    read must keep it, or a Postgres-authoritative registry sends no levels."""
+    from llm_gateway.db.registry import read_self_registered
+    from llm_gateway.workers import WorkerRegistry
+    hdrs = {"Authorization": "Bearer s3cret-for-tests"}
+    flagged = dict(REC, jobid="70009.PBS_SERVER", reg_file="70009.json", priority_scheduling=True)
+    plain = dict(REC, jobid="70010.PBS_SERVER", reg_file="70010.json")
+    assert client.post("/v1/workers/register", json=flagged, headers=hdrs).status_code == 200
+    assert client.post("/v1/workers/register", json=plain, headers=hdrs).status_code == 200
+    assert _wait(lambda: _psql("select reg_file, priority_scheduling from workers where reg_file in "
+                               "('70009.json','70010.json') order by 1")
+                 == [("70009.json", True), ("70010.json", False)])
+    rows = asyncio.run(read_self_registered(DSN))
+    cache = WorkerRegistry._cache_from_rows([r for r in rows if r["reg_file"] in ("70009.json", "70010.json")])
+    assert {w.reg_file: w.priority_scheduling for w in cache.values()} == {"70009.json": True, "70010.json": False}
+    # a re-registration without the flag (e.g. a relaunch) clears it
+    assert client.post("/v1/workers/register", json=dict(flagged, priority_scheduling=False),
+                       headers=hdrs).status_code == 200
+    assert _wait(lambda: _psql("select priority_scheduling from workers where reg_file='70009.json'") == [(False,)])

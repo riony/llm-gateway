@@ -1,0 +1,107 @@
+# DeepSeek-V4.1-Flash-1017 on vLLM 0.31.0 — the engine-migration twin of
+# deepseek-v4.1-flash-1017.toml (SGLang). Base = the recipe-H200 shape
+# (vllm-project/recipes DeepSeek-V4.1-Flash.yaml, 2026-10-17) validated in the
+# 2026-10-20 A/B (staging/vllm-comparison-20261020/RESULTS.md): 3.5x decode,
+# ~5-6x cold prefill vs SGLang, quality parity, same engram host-offload.
+#
+# TUNED 2026-10-20 (axes 1+2+3, worker 89252/89305 measurements, RESULTS.md):
+#   cudagraph capture list pinned (graphs 14.4 -> 6.2 GiB/GPU), mem 0.90 ->
+#   0.92, max_num_seqs 256. KV pool 3.69M -> 13.49M tokens (~25.7 concurrent
+#   512K contexts, 1.55x the SGLang pool); decode within noise (564 vs 552
+#   c=1), quality parity. Axis 4 (OffloadingConnector CPU tier) and axis 5
+#   (dspark k=8) tested and rejected — see RESULTS.md.
+#
+# Sizing (measured on the tuned worker 89252): weights 81.2 GiB/rank incl. the
+# host-pinned engram tables (23.6 GiB/rank via UVA), DSpark varlen CUDA graphs
+# 6.2 GiB/GPU, KV 34.5 GiB/GPU (13.49M tokens). Boot: ~7-18 min warm page
+# cache, ~75 min cold (shared storage read at ~146 MB/s).
+#
+# Gateway wiring notes (2026-10-20):
+# - vllm.sh consumes CUSTOM_ARGS (appended last — overrides generated flags)
+#   and honours LINEAR_BACKEND=none|auto (skips the legacy cutlass pin; V4.1
+#   MXFP8 resolves Marlin on auto).
+# - sglang_env pairs export HOST vars before vllm.sh is sourced: ENFORCE_EAGER=0
+#   turns OFF the GLM-era eager default (adaptive verification needs CUDA
+#   graphs), READY_TIMEOUT_S=10800 covers the cold boot.
+# - reasoning_effort_default deliberately ABSENT: whether vLLM 0.31 accepts a
+#   per-request reasoning_effort kwarg is unverified; confirm on the canary
+#   before adding (SGLang twin injects max).
+# - Response field: vLLM emits "reasoning", SGLang "reasoning_content". The
+#   gateway proxy passes bodies through; consumers parsing reasoning_content
+#   must be checked during the canary.
+
+[model]
+name           = "deepseek-v4.1-flash-1017-vllm"
+display_name   = "DeepSeek V4.1 Flash 1017 (485B MoE, vLLM 0.31, 512K ctx, text+image)"
+hf_repo        = "deepseek-ai/DeepSeek-V4.1-Flash-1017"
+parameters_b   = 485
+dtype          = "fp4"
+weights_dir    = "/MODEL_STORE/llm-models/deepseek-v4.1-flash-1017"
+
+[backend]
+name           = "vllm"
+min_version    = "v0.31.0"
+container      = "/MODEL_STORE/llm-apps/containers/vllm-v0.31.0.sif"
+container_home = "/MODEL_STORE/llm-apps/containers/vllm-v0.31.0.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE_DEDICATED"
+nodes          = 1
+gpus_per_node  = 4
+ncpus          = 48
+mem            = "1000gb"
+walltime       = "336:00:00"
+
+[backend_args]
+tensor_parallel_size   = 4
+pipeline_parallel_size = 1
+max_model_len          = 524288    # production parity (SGLang twin runs 512K)
+# Tuned axes 2+3 (2026-10-20): 0.92 is the recipe's own KV-validation value;
+# 256 matches SGLang production (1024 over-admits vs the pool).
+gpu_memory_utilization = 0.92
+max_num_seqs           = 256
+# Tuned axis 1: GB300 recipe capture list — caps graphs at bs 128, 6.2 GiB/GPU
+# (engine default captures to 512 at 14.4 GiB). Freed budget lands in KV.
+cudagraph_capture_sizes = "1,2,4,6,8,12,16,24,32,48,64,96,128"
+tool_call_parser       = "deepseek_v41"
+reasoning_parser       = "deepseek_v41"
+enable_auto_tool_choice = true
+# DeepSeek-measured sampling defaults (same convention as the SGLang twin):
+temperature_default    = 1.0
+top_p_default          = 0.95
+# 2026-10-20 (canary C5 confirmed the kwarg): inject reasoning_effort=max for
+# requests that don't specify it — restores the SGLang twin's convention.
+# worker.pbs reads this key from backend_args; vllm.sh routes it to
+# --default-chat-template-kwargs {"reasoning_effort":"max"}.
+reasoning_effort_default = "max"
+# Recipe V4.1 flags. --language-model-only REMOVED 2026-10-21 (user direction):
+# the checkpoint's vision tower (~0.4B SigLIP-class) now loads and the engine
+# serves text+image (was: image limit 0 -> 400 "At most 0 image(s) may be
+# provided in one prompt", 8 hits on worker 89366). The two JSON configs
+# (engram, DSpark) travel as semicolon-separated k=v pairs in sglang_env —
+# toml_section_get cannot pass inline JSON through custom_args (it truncates
+# at the first inner quote; failed boots 89104/89233, 2026-10-20). vllm.sh
+# assembles the JSON.
+custom_args = "--tokenizer-mode deepseek_v41"
+# The gateway forwards request bodies VERBATIM — the alias string stays in the
+# model field. SGLang tolerates the mismatch; vLLM 0.31 enforces
+# --served-model-name. VLLM_SERVED_ALIASES lists every consumer alias the
+# worker must answer to (vLLM accepts multiple served names). The proper fix
+# is a gateway-side model rewrite; this is the zero-gateway-risk path.
+sglang_env = ["ENFORCE_EAGER=0", "LINEAR_BACKEND=auto", "READY_TIMEOUT_S=10800", "VLLM_ENGRAM_OPTS=cpu_offload=true;use_thp=true", "VLLM_SPEC_OPTS=method=dspark;num_speculative_tokens=5;draft_sample_method=probabilistic;rejection_sample_method=block;enable_adaptive_verification=true", "VLLM_SERVED_ALIASES=default-group-medium:gateway-admin-medium:lab-b-medium:default-group-dsv41"]
+
+[gateway]
+idle_timeout_minutes   = 120
+served_model_name      = "deepseek-v4.1-flash-1017-vllm"
+# v0.5.14 per-model replacement timing (2026-10-22, owner-approved plan). The gateway-wide
+# readiness deadline (3600 s) and renewal lead (900 s) are too short for this model; these
+# apply to it alone and never to course-101. Budget: lead 4 h = readiness 3 h (matches
+# READY_TIMEOUT_S above) + verification 5 min + approval 15 min + drain 5 min + 35 min margin.
+# Rehearsal 90999 (2026-10-22, this exact launch, keyed, vision on) was ready in 458 s warm;
+# 90731 loaded cold in ~14 min. The queued-job deadline is unchanged: the lead never allows
+# a successor to sit in the queue.
+cold_start_max_seconds        = 10800
+replacement_lead_seconds      = 14400
+verification_timeout_seconds  = 300
+verification_approval_seconds = 900

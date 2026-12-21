@@ -21,7 +21,7 @@ default_resolution = "1024x1024"
 [backend]
 name           = "comfyui"
 # comfyui.sif is user-built (pytorch base + runtime bootstrap) and lives on
-# projects_vol — /usr/local/containers is root-only and has no comfyui image.
+# SHARED_STORAGE — /usr/local/containers is root-only and has no comfyui image.
 container      = "/SHARED_STORAGE/applications/containers/comfyui.sif"
 container_home = "/SHARED_STORAGE/applications/containers/comfyui.sif"
 

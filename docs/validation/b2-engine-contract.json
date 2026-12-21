@@ -1,0 +1,499 @@
+{
+ "probe": "scripts/probes/b2_contract",
+ "model": "gemma-3-4b-it (one running slot per arm)",
+ "record": "docs/B2_ENGINE_CONTRACT.md",
+ "arms": {
+  "sglang-large": {
+   "elapsed_s": 230.6,
+   "summary": {
+    "priority": {
+     "chat/hdr:x-override-priority": "higher_first",
+     "chat/body:priority": "higher_first",
+     "completions/hdr:x-override-priority": "ignored_fifo",
+     "completions/body:priority": "higher_first",
+     "responses/hdr:x-override-priority": "ignored_fifo",
+     "responses/body:priority": "ignored_fifo",
+     "messages/hdr:x-override-priority": "higher_first",
+     "messages/body:priority": "ignored_fifo",
+     "chat-image/body:priority": "higher_first"
+    },
+    "ids_echoed": {
+     "chat/hdr:x-override-rid": true,
+     "chat/body:rid": true,
+     "completions/hdr:x-override-rid": false,
+     "completions/body:rid": true,
+     "responses/hdr:x-override-rid": false,
+     "responses/body:request_id": true,
+     "messages/hdr:x-override-rid": false,
+     "messages/body:rid": false,
+     "chat/header_vs_body": "header"
+    },
+    "neutral_first": {
+     "responses_then_chat": "a",
+     "messages_then_chat": "a",
+     "completions_then_chat": "a",
+     "tie_chat_body": "a"
+    },
+    "preemption": {
+     "above_threshold": true,
+     "below_threshold": false
+    },
+    "completion": {
+     "chat/stream": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "chat/whole": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "completions/stream": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "completions/whole": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "responses/stream": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "responses/whole": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "messages/stream": [
+      200,
+      "end_turn",
+      true,
+      true
+     ],
+     "messages/whole": [
+      200,
+      "end_turn",
+      true,
+      true
+     ]
+    },
+    "cancellation": {
+     "stream_disconnect": 6.807,
+     "nonstream_disconnect": 1.647,
+     "duplicate_id": [
+      200,
+      400
+     ],
+     "abort_by_id_chat": 0.047,
+     "abort_by_id_messages": 0.046,
+     "abort_prefix": true,
+     "abort_unknown_id_status": 200
+    },
+    "inventory": {
+     "health_no_key": 503,
+     "models_no_key": 401,
+     "models_key": 200,
+     "metrics_no_key": 200,
+     "count_tokens": 200,
+     "embeddings": 400,
+     "image_chat": 200,
+     "image_messages": 200,
+     "messages_ignore_eos": 200,
+     "chat_n2": 200
+    },
+    "malformed_priority": {
+     "body_string": 400,
+     "body_float": 400,
+     "body_huge": 200,
+     "body_negative": 200,
+     "header_string": 400,
+     "header_float": 400
+    },
+    "calibration": {
+     "ok": true,
+     "tokens_per_s": 216.9,
+     "blocker_tokens": 1734
+    }
+   }
+  },
+  "sglang-small": {
+   "elapsed_s": 231.3,
+   "summary": {
+    "priority": {
+     "chat/hdr:x-override-priority": "ignored_fifo",
+     "chat/body:priority": "higher_first",
+     "completions/hdr:x-override-priority": "ignored_fifo",
+     "completions/body:priority": "higher_first",
+     "responses/hdr:x-override-priority": "ignored_fifo",
+     "responses/body:priority": "ignored_fifo",
+     "messages/hdr:x-override-priority": "ignored_fifo",
+     "messages/body:priority": "ignored_fifo",
+     "chat-image/body:priority": "higher_first"
+    },
+    "ids_echoed": {
+     "chat/hdr:x-override-rid": false,
+     "chat/body:rid": true,
+     "completions/hdr:x-override-rid": false,
+     "completions/body:rid": true,
+     "responses/hdr:x-override-rid": false,
+     "responses/body:request_id": true,
+     "messages/hdr:x-override-rid": false,
+     "messages/body:rid": false,
+     "chat/header_vs_body": "body"
+    },
+    "neutral_first": {
+     "responses_then_chat": "a",
+     "messages_then_chat": "a",
+     "completions_then_chat": "a",
+     "tie_chat_body": "a"
+    },
+    "preemption": {
+     "above_threshold": true,
+     "below_threshold": false
+    },
+    "completion": {
+     "chat/stream": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "chat/whole": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "completions/stream": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "completions/whole": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "responses/stream": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "responses/whole": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "messages/stream": [
+      200,
+      "end_turn",
+      true,
+      true
+     ],
+     "messages/whole": [
+      200,
+      "end_turn",
+      true,
+      true
+     ]
+    },
+    "cancellation": {
+     "stream_disconnect": 0.045,
+     "nonstream_disconnect": 1.647,
+     "duplicate_id": [
+      200,
+      400
+     ],
+     "abort_by_id_chat": 0.049,
+     "abort_by_id_messages": 6.936,
+     "abort_prefix": true,
+     "abort_unknown_id_status": 200
+    },
+    "inventory": {
+     "health_no_key": 503,
+     "models_no_key": 401,
+     "models_key": 200,
+     "metrics_no_key": 200,
+     "count_tokens": 200,
+     "embeddings": 400,
+     "image_chat": 200,
+     "image_messages": 200,
+     "messages_ignore_eos": 200,
+     "chat_n2": 200
+    },
+    "malformed_priority": {
+     "body_string": 400,
+     "body_float": 400,
+     "body_huge": 200,
+     "body_negative": 200,
+     "header_string": 200,
+     "header_float": 200
+    },
+    "calibration": {
+     "ok": true,
+     "tokens_per_s": 218.3,
+     "blocker_tokens": 1746
+    }
+   }
+  },
+  "vllm-fcfs": {
+   "elapsed_s": 219.1,
+   "summary": {
+    "priority": {
+     "chat/hdr:X-Vllm-Priority": "ignored_fifo",
+     "chat/body:priority": "ignored_fifo",
+     "completions/hdr:X-Vllm-Priority": "ignored_fifo",
+     "completions/body:priority": "ignored_fifo",
+     "responses/hdr:X-Vllm-Priority": "ignored_fifo",
+     "responses/body:priority": "ignored_fifo",
+     "messages/hdr:X-Vllm-Priority": "ignored_fifo",
+     "messages/body:priority": "ignored_fifo",
+     "chat-image/body:priority": "ignored_fifo"
+    },
+    "ids_echoed": {
+     "chat/hdr:X-Request-Id": true,
+     "chat/body:request_id": true,
+     "completions/hdr:X-Request-Id": true,
+     "completions/body:request_id": true,
+     "responses/hdr:X-Request-Id": false,
+     "responses/body:request_id": true,
+     "messages/hdr:X-Request-Id": true,
+     "messages/body:request_id": false,
+     "chat/header_vs_body": "header"
+    },
+    "neutral_first": {
+     "responses_then_chat": "a",
+     "messages_then_chat": "a",
+     "completions_then_chat": "a",
+     "tie_chat_body": "a"
+    },
+    "preemption": {
+     "strong_lower_value": false,
+     "strong_higher_value": false
+    },
+    "completion": {
+     "chat/stream": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "chat/whole": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "completions/stream": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "completions/whole": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "responses/stream": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "responses/whole": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "messages/stream": [
+      200,
+      "end_turn",
+      true,
+      true
+     ],
+     "messages/whole": [
+      200,
+      "end_turn",
+      true,
+      true
+     ]
+    },
+    "cancellation": {
+     "stream_disconnect": 0.028,
+     "nonstream_disconnect": 0.031,
+     "duplicate_id": [
+      200,
+      200
+     ],
+     "abort_requests_route_status": 404,
+     "responses_cancel_unknown_status": 404
+    },
+    "inventory": {
+     "health_no_key": 200,
+     "models_no_key": 401,
+     "models_key": 200,
+     "metrics_no_key": 200,
+     "count_tokens": 200,
+     "embeddings": 404,
+     "image_chat": 200,
+     "image_messages": 200,
+     "messages_ignore_eos": 200,
+     "chat_n2": 400
+    },
+    "malformed_priority": {
+     "body_string": 400,
+     "body_float": 400,
+     "body_huge": 200,
+     "body_negative": 200,
+     "header_string": 200,
+     "header_float": 200
+    },
+    "calibration": {
+     "ok": true,
+     "tokens_per_s": 120.7,
+     "blocker_tokens": 965
+    }
+   }
+  },
+  "vllm-prio": {
+   "elapsed_s": 218.0,
+   "summary": {
+    "priority": {
+     "chat/hdr:X-Vllm-Priority": "lower_first",
+     "chat/body:priority": "lower_first",
+     "completions/hdr:X-Vllm-Priority": "lower_first",
+     "completions/body:priority": "lower_first",
+     "responses/hdr:X-Vllm-Priority": "lower_first",
+     "responses/body:priority": "lower_first",
+     "messages/hdr:X-Vllm-Priority": "lower_first",
+     "messages/body:priority": "ignored_fifo",
+     "chat-image/body:priority": "lower_first"
+    },
+    "ids_echoed": {
+     "chat/hdr:X-Request-Id": true,
+     "chat/body:request_id": true,
+     "completions/hdr:X-Request-Id": true,
+     "completions/body:request_id": true,
+     "responses/hdr:X-Request-Id": false,
+     "responses/body:request_id": true,
+     "messages/hdr:X-Request-Id": true,
+     "messages/body:request_id": false,
+     "chat/header_vs_body": "header"
+    },
+    "neutral_first": {
+     "responses_then_chat": "a",
+     "messages_then_chat": "a",
+     "completions_then_chat": "a",
+     "tie_chat_body": "a"
+    },
+    "preemption": {
+     "strong_lower_value": false,
+     "strong_higher_value": false
+    },
+    "completion": {
+     "chat/stream": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "chat/whole": [
+      200,
+      "stop",
+      true,
+      true
+     ],
+     "completions/stream": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "completions/whole": [
+      200,
+      "length",
+      true,
+      true
+     ],
+     "responses/stream": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "responses/whole": [
+      200,
+      "completed",
+      true,
+      true
+     ],
+     "messages/stream": [
+      200,
+      "end_turn",
+      true,
+      true
+     ],
+     "messages/whole": [
+      200,
+      "end_turn",
+      true,
+      true
+     ]
+    },
+    "cancellation": {
+     "stream_disconnect": 0.029,
+     "nonstream_disconnect": 0.024,
+     "duplicate_id": [
+      200,
+      200
+     ],
+     "abort_requests_route_status": 404,
+     "responses_cancel_unknown_status": 404
+    },
+    "inventory": {
+     "health_no_key": 200,
+     "models_no_key": 401,
+     "models_key": 200,
+     "metrics_no_key": 200,
+     "count_tokens": 200,
+     "embeddings": 404,
+     "image_chat": 200,
+     "image_messages": 200,
+     "messages_ignore_eos": 200,
+     "chat_n2": 400
+    },
+    "malformed_priority": {
+     "body_string": 400,
+     "body_float": 400,
+     "body_huge": 200,
+     "body_negative": 200,
+     "header_string": 200,
+     "header_float": 200
+    },
+    "calibration": {
+     "ok": true,
+     "tokens_per_s": 123.9,
+     "blocker_tokens": 991
+    }
+   }
+  }
+ }
+}
