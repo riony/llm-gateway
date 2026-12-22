@@ -1,0 +1,101 @@
+# Amazon Ergo 1.0 (1.1T MoE, 55B active) — MXFP4 checkpoint, DSpark draft.
+# Qualified 2026-12-08 via the model-qualification-loop:
+#   weights  626.1 GB / 80 files sha256-verified (dl job 122090)
+#   SIF      vllm-ergo-ce9a16ef.sif (vllm/vllm-openai:amazon-fmr-ergo @
+#            ce9a16ef7397842efaaaed5eaf41ac81a8c7eda3514bee23ebd9f8ffbe36b40b,
+#            vLLM 0.1.dev26190+g7fd7b0f93.d20261201, SM90, CUDA 13.2)
+#   canary   122131 node04 PASS (28 s); boot 123514 node04 PASS: DP2xTP4+EP8,
+#            MarlinExperts mxfp4, FLASHINFER attention, DSpark 8-token,
+#            first inference HTTP 200 correct, teardown 0 residual.
+# Official recipe: recipes.vllm.ai/Amazon-FMR/Ergo preset h200_dep2_tp4.
+#
+# ROOT-CAUSE NOTES (three failed boots, all understood — see
+# staging/ergo-tests/ logs):
+#   122136: TP8 shape auto-selects HummingGroupedExperts (no Ergo route
+#           normalization). Fix: the recipe's DP2xTP4 shape + --moe-backend
+#           marlin (explicit flag, never auto).
+#   122138/122147: cudaErrorUnsupportedPtxVersion — CUDA 13.2 PTX in a torch
+#           copy kernel during replace_parameter; the r580.126.20 host driver
+#           cannot JIT it. VLLM_ENABLE_CUDA_COMPATIBILITY=1 is a NO-OP under
+#           apptainer exec (consumed by the image ENTRYPOINT, which never
+#           runs). Fix (probe 123513): LD_PRELOAD the image's bundled compat
+#           driver via sglang_env — worker.pbs wraps every sglang_env var as
+#           APPTAINERENV_* which apptainer maps into the container despite
+#           --cleanenv. Verified causal: full mxfp4->Marlin prep fails on the
+#           host driver and passes with the preload.
+#
+# DP NOTE: --data-parallel-multi-port-external-lb makes DP rank 1 serve on
+# PORT+1. The gateway fronts PORT (DP rank 0) only; rank 1 serves the same
+# model for direct in-job use. Port collision risk exists only if another
+# worker shares the node (it cannot: ngpus=8 takes the whole node).
+
+[model]
+name           = "ergo-1.0"
+display_name   = "Amazon Ergo 1.0 (1.1T MoE MXFP4, 55B Active, 1M ctx, DSpark)"
+hf_repo        = "Amazon-FMR/Ergo"
+parameters_b   = 1100
+dtype          = "mxfp4"
+weights_dir    = "/MODEL_STORE/llm_weights/ergo-1.0-mxfp4"
+
+[backend]
+name           = "vllm"
+min_version    = "0.1.dev26190"
+container      = "/MODEL_STORE/llm-apps/containers/vllm-ergo-ce9a16ef.sif"
+container_home = "/MODEL_STORE/llm-apps/containers/vllm-ergo-ce9a16ef.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE_DEDICATED"
+nodes          = 1
+gpus_per_node  = 8
+ncpus          = 48
+mem            = "1000gb"
+walltime       = "120:00:00"    # owner instruction 2026-12-05
+
+[backend_args]
+tensor_parallel_size   = 4      # DP2 x TP4 = 8 GPUs (DP via custom_args)
+pipeline_parallel_size = 1
+max_model_len          = 1048576
+# The proven boot ran the vLLM default 0.90 (recipe sets no utilization);
+# 50.82 GiB/GPU KV observed. Do not raise without a measured re-boot.
+gpu_memory_utilization = 0.90
+max_num_seqs           = 32     # recipe value
+attention_backend      = "FLASHINFER"
+enable_prefix_caching  = true
+tool_call_parser       = "ergo"
+reasoning_parser       = "ergo"
+enable_auto_tool_choice = true
+# generation_config.json ships max_new_tokens 131072 + temperature 1.0 /
+# top_p 0.99, so the recipe's --override-generation-config is redundant.
+temperature_default    = 1.0
+top_p_default          = 0.99
+# Recipe flags with no TOML/sglang_env hook: DP shape, draft KV pool,
+# tool strictness, EP dispatch backend, attention backend (backend_args'
+# attention_backend is validated by worker.pbs but only sglang.sh consumes
+# it — vllm.sh has no --attention-backend hook, so it rides custom_args).
+custom_args = "--data-parallel-size 2 --data-parallel-size-local 2 --data-parallel-multi-port-external-lb --draft-kv-pool --tool-strict-level function --all2all-backend allgather_reducescatter --attention-backend FLASHINFER"
+# sglang_env pairs are exported host-side AND auto-wrapped APPTAINERENV_* for
+# the container. LD_PRELOAD is the compat-driver fix (see header); the engine
+# vars match the recipe. VLLM_SPEC_OPTS is assembled into --speculative-config
+# by vllm.sh (inline JSON cannot travel via custom_args).
+sglang_env = [
+  "LD_PRELOAD=/usr/local/cuda/compat/libcuda.so.1:/usr/local/cuda/compat/libnvidia-ptxjitcompiler.so.1",
+  "VLLM_USE_RUST_FRONTEND=1",
+  "VLLM_ENGINE_READY_TIMEOUT_S=1800",
+  "NCCL_CUMEM_ENABLE=1",
+  "VLLM_ALLREDUCE_USE_SYMM_MEM=0",
+  "MOE_BACKEND=marlin",
+  "VLLM_SPEC_OPTS=method=dspark;model=/MODEL_STORE/llm_weights/ergo-1.0-dspark;num_speculative_tokens=8;attention_backend=FLASH_ATTN;draft_sample_method=probabilistic;rejection_sample_method=block",
+  "VLLM_SERVED_ALIASES=ergo-1.0:default-group-test:gateway-admin-test:lab-b-test",
+  "READY_TIMEOUT_S=10800",
+]
+
+[gateway]
+idle_timeout_minutes   = 120
+served_model_name      = "ergo-1.0"
+# Warm boot measured 11 min (123514); cold shared storage load of the 583 GiB
+# checkpoint can reach ~1-2 h. Same margins as the deepseek vLLM twin.
+cold_start_max_seconds        = 10800
+replacement_lead_seconds      = 14400
+verification_timeout_seconds  = 300
+verification_approval_seconds = 900

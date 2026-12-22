@@ -31,11 +31,15 @@ forward_port_high = 39999
 
 [cluster]
 user = "CLUSTER_USER"
-host = "HEAD_NODE_IP"           # the GPU cluster head (HEAD_NODE); IP is canonical
+host = "HEAD_NODE_IP"           # cluster1 head (HEAD_NODE); IP is canonical
 ssh_port = 22
 llm_gateway_home = "/home/CLUSTER_USER/llm-gateway"
 registry_dir     = "/home/CLUSTER_USER/llm-gateway/state/workers"
 
+# v0.3.65: ssh reads ONLY this file (`-F`), not /etc/ssh/ssh_config. Set it where the
+# gateway's sandboxed user unit makes root-owned ssh_config.d files look foreign and
+# OpenSSH 10 exits 255 ("Bad owner or permissions") -- e.g. the STANDBY_HOST standby.
+# ssh_config_file = "~/.ssh/config"
 # ssh ControlMaster socket + persist window
 ssh_master_path = "/tmp/llm-gateway-master.sock"
 # "yes" = never expire (gateway owns it; ssh.ensure_alive() self-heals if it
@@ -93,9 +97,85 @@ tokens = []
 # submit_lease_mode = "shadow"   # Phase 2: off | shadow (markers authoritative, leases
 #                                #   alongside, disagreements counted) | enforce (leases
 #                                #   authoritative; DB outage falls back to markers, counted)
-# registry_mode = "shadow"       # Phase 2: off | shadow (shared storage scrape authoritative, self-registered
+# registry_mode = "shadow"       # Phase 2: off | shadow (file scrape authoritative, self-registered
 #                                #   rows compared, disagreements counted) | enforce (DB is the
-#                                #   registry; shared storage scrape only as fallback, counted)
+#                                #   registry; file scrape only as fallback, counted)
+# token_reconcile = "observe"    # Token-sync repair: off | observe (default; read-only report on
+#                                #   /health.postgres.token_reconcile, every 60 s, configured primary
+#                                #   only) | on (converge Postgres tokens/token_audit to the file,
+#                                #   re-apply a Postgres revocation to a restored file). "on" needs:
+# token_audit_since = ""         #   an ISO-8601 instant in the past and a WHOLE second (no
+#                                #   fraction: audit timestamps have 1 s resolution), e.g.
+#                                #   "2026-11-20T00:00:00+08:00". Fractional or future: "on" runs as
+#                                #   observe with last_error "ConfigError".
+#                                #   Audit lines from then on are delivered; earlier lines are the
+#                                #   backlog, delivered only by `gateway-admin pg-audit-reconcile`.
 # --- and under [gateway] ---
 # worker_registration_secret_file = "/home/CLUSTER_USER/.config/llm-gateway/reg.secret"   # 0600, on GATEWAY_HOST AND the cluster NFS home
 # registration_url = "https://<gateway-host>:8443/v1/workers/register"
+
+# v0.3.64 request priority (docs/REQUEST_PRIORITY.md). Absent = off. When a worker is
+# full, heavy recent users of that model wait behind lighter ones; admins start higher;
+# permanent users are always first. "observe" computes and reports only; "enforce" sets
+# the SGLang `priority` field for the models listed and launches their new workers with
+# priority scheduling (groups listed only; an admission_opt_out_groups group never).
+# [priority]
+# mode = "observe"                       # off | observe | enforce
+# groups = ["gateway-admin", "default-group"]        # plus any group sharing their workers is scored
+# models = []                            # enforce: SGLang served names, or ["*"]
+# permanent_users = []                   # names honoured on SUPERADMIN tokens only: always 100
+# permanent_tokens = []                  # token prefixes (lgw_...), any role: always 100
+# history_host = ""                      # standby: Postgres host[:port] for the promotion replay
+# half_life_seconds = 3600
+# output_token_weight = 4                # completion tokens count 4x uncached prompt tokens
+# inflight_cost_tokens = 20000           # each request still running
+# scale_tokens = 10000                   # base level below 10x this; -step per further 10x
+# step = 5
+# user_base = 20
+# admin_base = 30                        # token role owner / admin / dev
+# floor = 0
+# permanent_priority = 100
+# preemption_threshold = 50              # only an arrival this much higher pauses running work
+
+# Phase B (B1) free scheme (the internal user-platform plan). Absent or
+# enabled = false (the default): every lgu_ token is refused (401), the portal shows no
+# registration, nothing reads the scheme tables. Needs [postgres] dsn: scheme accounts and
+# lgu_ tokens live ONLY there (legacy tokens stay in tokens.json and are never looked up
+# in Postgres). An lgu_ token fails closed (503) once the cache has not refreshed for
+# max_disconnected_seconds. Registration also needs a policy version in force
+# (gateway-admin scheme aup-add / aup-activate) and, while invitations_required, an
+# invitation per account name (gateway-admin scheme invite NAME).
+# [scheme]
+# enabled = false
+# group = "scheme-users"                   # examples/group-scheme-users.toml (route-only)
+# token_days = 180
+# max_disconnected_seconds = 900         # worst-case stale-revocation window
+# poll_seconds = 5
+# invitations_required = true            # the closed pilot
+# challenge_seconds = 600
+# challenges_per_session_hour = 6
+# [scheme.clusters.PBS_SERVER]                 # through the gateway's own SSH master
+# via = "admin"
+# probe = "/home/CLUSTER_USER/llm-gateway/scripts/cluster/llmgw-scheme-probe"
+# drop_dir = "/scratch/CLUSTER_USER/llmgw-enrol"
+# [scheme.clusters.cluster2]              # a dedicated key; its forced command is the probe
+# via = "ssh"
+# host = "HEAD_NODE_IP_2"
+# user = "CLUSTER_USER"
+# key = "~/.config/llm-gateway/keys/scheme-cluster2"
+# drop_dir = "/scratch/llmgw-enrol"
+
+# Phase B (B2a) per-job worker keys (the internal user-platform plan). A listed
+# group's NEW single-model SGLang launches enforce a key derived on the node from this
+# secret and the job id; the gateway derives the same key and sends it (never a client
+# credential), so nobody can use the worker directly or call its admin routes. Unlisted
+# groups, cohost jobs (worker_multi.pbs) and other backends launch as before. Running
+# workers keep what they registered with. Both gateways need the SAME secret_file; the
+# cluster copy must match (keyed launches are refused otherwise):
+#   gateway-admin worker-auth init     # creates secret_file (0600) if absent
+#   gateway-admin worker-auth push     # copies it to cluster_secret_file over SSH stdin
+#   gateway-admin worker-auth check    # fingerprints must match
+# [worker_auth]
+# groups = []                            # e.g. ["gateway-admin"]; course-101 only with owner approval
+# secret_file = "/home/CLUSTER_USER/.config/llm-gateway/worker-key.secret"
+# cluster_secret_file = "/home/CLUSTER_USER/.config/llm-gateway/worker-key.secret"

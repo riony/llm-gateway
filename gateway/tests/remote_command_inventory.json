@@ -1,0 +1,65 @@
+{
+  "enrolment.py": {
+    "ast_sha256": "36403d2a1e7181b24310118d6c4c53b5868c79e350e868da13ff63250a45f756",
+    "references": [
+      "ClusterProbe.run"
+    ],
+    "review": "ClusterProbe.run invokes the configured eligibility/enrolment probe; no PBS mutation. Review probe dispatch and argument construction on changes. AD C2 (2026-11-02, feature/ad-integration): verify() now asks every head's read-only eligibility verb; dispatch and argv unchanged. AD follow-ups (2026-11-02, AD-20261102-02): store refusal 'sid_in_use' is reported to the person as 'identity_conflict' and its detail goes to the refusal audit; no probe, dispatch or argv change. AD follow-ups 2 (2026-11-02, AD-20261102-03): recheck_all passes the stored GUID and SID each verdict was computed from to the store; no probe, dispatch or argv change. AD follow-ups 3 (2026-11-02, AD-20261102-04): recheck_all also passes the stored identity status it read; no probe, dispatch or argv change. AD follow-ups 4 (2026-11-02, AD-20261102-05): recheck_all also passes the stored status time; no probe, dispatch or argv change. AD release fix (2026-11-03, AD-20261103-01): the status time is passed as whole microseconds (key renamed); no probe, dispatch or argv change. AD readiness package (2026-11-03, AD-20261103-02): recheck_all also passes the account's token-change revision it read; no probe, dispatch or argv change. v0.8.0 (2026-11-03, AD-20261103-02): two alert log lines drop usernames and name accounts by number; no probe, dispatch or argv change."
+  },
+  "failover.py": {
+    "ast_sha256": "65153599435676a1cae0e9431e8f1b029557eff4c1197fe3af4ffd7aae58fdaa",
+    "references": [
+      "_remote_round_trip"
+    ],
+    "review": "_remote_round_trip runs true only, to verify cluster reachability."
+  },
+  "webadmin.py": {
+    "ast_sha256": "28b72841117c124565151980358e1975a3dc99aec64ff863c7f54b5acc668d62",
+    "references": [
+      "register_admin_routes.clear_group_hf_token",
+      "register_admin_routes.pbs_stats",
+      "register_admin_routes.set_group_hf_token",
+      "register_admin_routes.worker_logs"
+    ],
+    "review": "pbs_stats and worker_logs read PBS/logs. set_group_hf_token and clear_group_hf_token write/delete only the group HF secret. No PBS mutation. Serving lock: _require_serving_unlocked only refuses (403) before the existing bodies of update_serving, the two override writers and the two HF-token writers; list_groups gains one field. No command, argument builder or reference changed."
+  },
+  "workers.py": {
+    "ast_sha256": "8cf7fb62be74ef267475393ff490a8ff54d668817c9c820ec22b4435850832c6",
+    "references": [
+      "WorkerRegistry._check_cluster_worker_secret",
+      "WorkerRegistry._check_verification_launch_files",
+      "WorkerRegistry._copy_logs_on_exit",
+      "WorkerRegistry._exec_host_addrs",
+      "WorkerRegistry._job_exec",
+      "WorkerRegistry._live_pbs_jobids",
+      "WorkerRegistry._marker_claim",
+      "WorkerRegistry._marker_find",
+      "WorkerRegistry._marker_find",
+      "WorkerRegistry._marker_find",
+      "WorkerRegistry._marker_release",
+      "WorkerRegistry._pbs_job_raw",
+      "WorkerRegistry._pbs_job_state",
+      "WorkerRegistry._pick_pinned_host",
+      "WorkerRegistry._read_verified_permit",
+      "WorkerRegistry._reap_stale_registry",
+      "WorkerRegistry._reap_stale_registry",
+      "WorkerRegistry._replace_marker_claim",
+      "WorkerRegistry._replace_marker_claim",
+      "WorkerRegistry._replace_marker_remove",
+      "WorkerRegistry._replace_marker_write",
+      "WorkerRegistry._submit_inner",
+      "WorkerRegistry._sweep_queued_boots",
+      "WorkerRegistry._verified",
+      "WorkerRegistry.find_inflight_job",
+      "WorkerRegistry.pbs_capacity.read",
+      "WorkerRegistry.pbs_job_status",
+      "WorkerRegistry.reap_orphaned_submit_markers",
+      "WorkerRegistry.reap_orphaned_submit_markers",
+      "WorkerRegistry.reap_orphaned_submit_markers",
+      "WorkerRegistry.refresh",
+      "WorkerRegistry.registry_view",
+      "WorkerRegistry.stop_worker"
+    ],
+    "review": "WorkerRegistry._job_exec is the sole guarded mutation dispatcher. Other raw references read registry/PBS/nodes/identity/launch fingerprints, copy logs, manage submit/replacement markers and registry cleanup, or write pre-submit arguments. The reviewed markers cannot stop a running job; verification release permits use _job_exec. Whole-module hashing includes command builders, constants and nested readers. Review every changed command and its builders before replacing this digest. Stop confirmation: _pbs_job_state is read-only qstat with numeric IDs; E is not termination. Normal qdel retains _job_exec authority and ordinary stops no longer force-delete. Cleanup command is unchanged; timeout handling only preserves state. Stop review follow-up: retirement publishes the existing 24-hour recovery TTL before stopping; typed SSH connection failures preserve unconfirmed state. No command, argument builder or guarded dispatch changed. Orphan sweep follow-up: its lease now outlasts a bounded stop plus SSH cleanup; no command or guarded dispatch changed. Priority launch guard: only the flag decision before the existing submit changed; prio_env is still launch_env() or empty in the same command. No command, argument builder or guarded dispatch changed. v0.9.2 review (2026-12-14, release/v0.9.2 after bb9e972): the 33 reference scopes are unchanged against 0503dc0 (recomputed from both trees). Changes: pbs_capacity's split_eligible reads ModelSpec.split_launch (no command change); _submit_inner may append the constant ' --no-split' to group_flags, which only reaches the worker_submit.sh command sent through _job_exec (job_control.require before dispatch), no new input on any command line; _maybe_submit_replacements records a deferral on a failed plain renewal (no remote command). No new raw exec_remote use; no job mutation outside _job_exec. Path cutover review (2026-12-15, on 5a5739c): the 33 reference scopes are unchanged; the only change is the constant destination prefix in _copy_logs_on_exit (/SCRATCH_STORE -> /MODEL_STORE), a non-mutating mkdir+cp on the head; no new input, no job mutation outside _job_exec. Behaviour note: the head mounts /MODEL_STORE (it never mounted /SCRATCH_STORE), so this copy now succeeds where it silently failed before."
+  }
+}

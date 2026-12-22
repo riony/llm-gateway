@@ -1,0 +1,8 @@
+--disable-cuda-graph
+--disable-fast-image-processor
+--disable-outlines-disk-cache
+--enable-dp-attention
+--enable-flashinfer-allreduce-fusion
+--monokernel-backend
+--show-time-cost
+--triton-attention-reduce-in-fp32

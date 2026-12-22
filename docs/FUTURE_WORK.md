@@ -5,7 +5,7 @@ initial project (Phases 0-6 + the long-context investigation) and explicitly
 **deferred** rather than implemented. They aren't blocking the current
 production deployment but are worth re-evaluating periodically.
 
-Last updated: 2026-09-17 (item 13: worker API node targeting / status codes / qstat).
+Last updated: 2026-10-16 (items 15-16: self-service onboarding and load history; item 14 re-cut into the internal user-platform plan).
 
 ---
 
@@ -245,7 +245,7 @@ without hardware changes.
 - *Node targeting:* `worker_submit.sh --hosts <node>` exists and the gateway uses it
   internally (v0.3.39 `_pick_pinned_host` pins the next boot AWAY from a node that
   just failed). There is no API or per-request way for an operator to say "boot this
-  worker on hpc-the GPU cluster-gNN". `POST /v1/workers/boot` takes only the model.
+  worker on nodeNN". `POST /v1/workers/boot` takes only the model.
 - *Status:* `GET /v1/workers` lists registry state (`pending|booting|ready|stopped`)
   and `/health.replacements` / `.crash_reboot` / `.admission` carry their own phases.
   Nothing maps a worker to one lifecycle code that also covers the PBS side
@@ -267,7 +267,7 @@ and the first replace run on a live worker (operator wants to pick the node).
 
 **What lands (one release, v0.3.4x):**
 1. `POST /v1/workers/boot` and `POST /v1/admin/workers/{jobid}/replace` accept an
-   optional `"node": "hpc-the GPU cluster-gNN"` (single-node jobs only; validated against
+   optional `"node": "nodeNN"` (single-node jobs only; validated against
    `pbsnodes` name + queue `Qlist` + free shape via the v0.3.40 capacity check,
    refused with 409 when the node cannot take the job, so the request never
    queues). Passed through as `--hosts`. Explicit node wins over the bad-node pin.
@@ -289,6 +289,225 @@ and the first replace run on a live worker (operator wants to pick the node).
 **Effort:** ~1 day including tests: the status mapper is the only new logic
 (table-driven from `job_state`/`substate`/registry state), plus the redaction
 test for `Variable_List`. Node validation reuses `pbs_capacity` + `_free_nodes`.
+
+---
+
+## 14. User-facing endpoint status, usage and load dashboard
+
+**Requested:** 2026-10-13 (owner): give endpoint users a dashboard where they can
+see endpoint/model status, token usage patterns, server load and request queue depth.
+
+**State (2026-10-16):** release 1 BUILT as the v0.4.2 portal foundation
+(the internal user-platform plan): `/v1/status`, `/v1/me/usage?range=`,
+the read-only `/portal` with server-side sessions, request ids and the usage-quality /
+timing instrumentation. Releases 2 and 3 (live load, patterns) are items 16 / Phase D.
+Original scoping kept below. Much of the
+collection already exists; the main gaps are safe user access, scoped API responses
+and historical worker-load data. Consolidated from the two 2026-10-13 drafts.
+This does not require enabling request priority,
+changing admission policy or waiting for v0.4.0 submit identities.
+
+**What exists today (checked against source on 2026-10-13):**
+
+| Surface | Already available | Gap for ordinary endpoint users |
+|---|---|---|
+| Operator benchboard on STANDBY_HOST, `http://127.0.0.1:8811/` | Per-worker running/queued inference requests, generation tokens/s, KV-cache fraction, GPU telemetry; usage trends, model/group summaries and gateway status | Local operations view; its server does not authenticate or tenant-filter `/api/state`, `/api/raw` or SSE. It must not be published unchanged as a user portal. |
+| Gateway `/admin` | Authenticated owner/admin usage summaries by user, model and day, plus worker status and management | An administrative console, not a member dashboard; mixes read and write controls. Its Metrics tab advertises seven days but currently omits the cutoff from its usage queries; fix that before reusing it. |
+| `GET /v1/me/usage` | Authenticated `(group, user)`-scoped calendar-month prompt/completion/cached token totals and last 20 requests | No selectable historical time buckets or live model load; currently reads the answering gateway's local ledger, not a complete cross-host view. |
+| `GET /v1/workers` | Authenticated registry state for workers owned by the caller's group | Does not represent all workers a route-only/sharing group can use, nor expose engine queue depth; its raw worker/forward records are not the proposed public contract. |
+
+**Reuse constraints checked in code:** `/v1/workers` and `/v1/admin/metrics` force a
+registry refresh and therefore a remote SSH command on the head per call (not
+necessarily a new SSH connection). Even `refresh(force=False)` may scrape when its
+cache expires. New page reads need a snapshot-only accessor, with refresh owned by
+background tasks. The existing token-gated `/metrics` response is gateway-wide;
+do not forward it to members as a scoped status API.
+
+Model config inventory at `b384137`: 46 TOMLs, of which 30 SGLang files explicitly
+set `backend_args.enable_metrics = true`; two use vLLM and 14 use media/custom
+backends. These are configuration counts, not 38 proven working metrics endpoints.
+Verify the actual backend, launcher flags and live worker incarnation before claiming
+coverage. Unsupported engines need adapters, not just a generic config toggle.
+
+**Why deferred / trigger:** the existing board was built for operators. User demand
+now makes an authenticated, read-only view worth implementing; publishing the
+existing operations board alone would expose other groups' data and internal details.
+
+**What users should see:**
+
+- **My usage:** requests and prompt, completion and cached tokens by model over
+  1 h / 24 h / 7 d / 30 d; hourly/daily patterns, error counts and latency percentiles.
+  Label cached tokens as a component, not an extra total. Show reporting coverage;
+  requests without reported usage are unknown, not zero-cost. Priority estimates and
+  weighted priority points must not appear as measured token usage or billing.
+- **Models I can access:** ready, booting, draining, unavailable or unknown, with
+  last observation time and partial/stale indicators. Resolve aliases and shared
+  workers using the gateway's actual routing permissions. An idle model with no
+  worker is a cold-start state, not automatically an outage.
+- **Live load:** active and queued inference requests, output tokens/s, KV-cache
+  utilisation and effective concurrency capacity where measured. Show each worker
+  and a correctly aggregated model view, including measurement coverage. Deduplicate
+  shared/cohosted workers and replicas; separate user-owned usage from aggregate
+  contention on a worker the user is permitted to use.
+- **Queue meaning:** distinguish the engine's inference queue, requests waiting
+  for a cold boot, and a PBS job waiting for resources. These are different waits.
+  Do not present gateway in-flight counts as an engine queue or PBS queue depth.
+- **Load interpretation:** show idle/busy/queueing/unknown with the underlying
+  evidence and configurable thresholds. GPU utilisation or allocated GPU memory
+  alone is not a saturation percentage. A capacity ratio needs the worker's actual
+  effective limit, not an assumed value from a model file. Queue depth alone cannot
+  promise an ETA, especially with variable context lengths and priority scheduling.
+
+**What lands (three proposed releases, each useful on its own):**
+
+1. **Status and own usage.** Add a read-only `/status` page under the gateway's
+   authenticated origin. Proposed `GET /v1/status` returns models the caller can
+   actually use: ready, cold (boots on a generation request), booting, queued in
+   PBS, draining, unavailable or unknown, plus an aggregated ready-worker count and
+   separately labelled gateway in-flight count. Resolve aliases and sharing through
+   routing permissions rather than filtering only worker ownership. A cached
+   admission hint is allowed/refused/unknown with an observation time, not a promise
+   of capacity when the user next submits. Never run the live preflight per page load.
+   Typical cold-boot wait is a historical p50 with sample count and coverage, only
+   when reliable submitted/start/ready observations exist. The current `job_history`
+   does not retain all those timestamps separately, so do not derive an exact boot
+   duration from it; otherwise show unavailable or an explicitly sampled interval.
+   Extend `/v1/me/usage` with bounded ranges and hour/day buckets for own usage,
+   errors and latency. Current query parameters do not already provide that feature.
+2. **Live load.** Add a gateway background poller, initially every 15 seconds with
+   bounded concurrency and timeouts, for READY workers whose metric endpoint is
+   supported and whose local forward already exists. Reuse benchboard's SGLang/vLLM
+   parsing. Do not create a forward, boot a worker or run head commands to satisfy
+   a page request; a worker without an existing observable path stays unknown.
+   Reusing a sanitised collector cache is an alternative if it avoids duplicate
+   scraping. `/v1/status` adds running and queued requests, KV-cache fraction,
+   output tokens/s, effective capacity where measured, coverage and `as_of`.
+   Sustained queueing (for example, two consecutive polls) can identify contention;
+   a saturated label requires measured queue/capacity or latency evidence. KV >90%
+   alone is a pressure indicator, not proof of saturation. Failed/stale/unsupported
+   measurements are unknown, never idle. No worker relaunch or model config change
+   is implicitly authorised by this feature.
+3. **Usage patterns.** Add hour-of-day by weekday heatmaps, per-model share and
+   scoped CSV export. Members see their own usage; approved aggregate group totals
+   may be shown by policy, while per-user breakdowns remain owner/admin-only.
+   Read complete usage through a scoped server-side layer over the mirrored ledger
+   when available, deduplicated by source host and record ID. Show replication lag
+   and label host-local fallback as partial. Cross-host completeness needs a reachable
+   read source but not the wider authoritative-store cutover or an unapproved replica
+   access change. Persistent worker-load history and time-to-first-token/queue-wait
+   instrumentation are separately scoped extensions: collect forward, retain bounded
+   samples per worker incarnation/model, and reset rate baselines after restarts.
+   A caller's own priority standing may be added later, clearly labelled observe or
+   enforce; priority points remain distinct from measured token totals.
+
+**Access and rollout constraints:**
+
+- Read-only, opt-in per group (proposed `[status] groups` setting, not present today).
+  lab-a is the proposed pilot, subject to owner approval, with an existing member
+  and group-admin token. Its frozen-token rule remains in force. course-101 stays excluded
+  unless explicitly included; no change to admission, priority or submit identity.
+- Reuse existing token identity and role rules with a short-lived, read-only browser
+  session. Decide the session mechanism before implementation; do not copy the
+  admin console's persistent token storage, put tokens in URLs, or assume JavaScript
+  sessionStorage protects a bearer token from script access. Members see only their
+  `(group, user)` records plus policy-approved group aggregates; superadmins retain
+  the operations view. Enforce scope on JSON, SSE and exports at the server.
+- Poll the page approximately every 15-30 seconds, with source ages. Page requests
+  use caches only, not SSH/PBS, fresh database aggregation, or worker lifecycle
+  actions. Background usage aggregation has bounded ranges/query cost. Do not grant
+  the browser or a separate public frontend SSH or unrestricted database credentials.
+- No node names, raw PBS job IDs, other tenants' identities, prompts or generated
+  content in member responses. Show shared-worker contention as aggregate load,
+  without attributing it to another group. Budget labels distinguish a group
+  allowance from a personal allowance.
+- Review, CI and owner approval before each tagged gateway release and handover.
+  Public access/DNS/TLS changes are separate deployment decisions. Benchboard remains
+  the operator board. The current `/admin` is not a substitute for a member portal.
+
+**Acceptance checks:** two groups with the same username cannot see each other's
+usage; an alias-only token cannot discover its hidden canonical name; a sharing
+group sees load for usable workers without another tenant's identities or request
+contents; raw/admin APIs cannot bypass scope. Cover partial scrapes, counter resets,
+failover, missing token counts, replica lag, stale/disconnected pages and unsupported
+backends. Prove viewing/polling performs no submit, cancel or boot operation. No
+prompts, generated text, token secrets, internal hostnames or raw PBS records in the
+member response. Retention and query limits are part of the contract.
+
+**Effort (initial coding estimates, not delivery commitments):**
+
+| Release | Baseline estimate | Re-estimation gates |
+|---|---|---|
+| Status and own usage | about 1.5 days | Session design, strict cached reads, tenant/alias scope, historical query bounds and truthful boot-time coverage |
+| Live load | about 1.5 days | Existing-forward coverage, actual backend metrics, stale/counter-reset tests and shared-worker aggregation |
+| Usage patterns | about 1 day | Cross-host source/lag handling, member/group visibility and safe CSV export |
+
+Allow roughly 3-5 engineering days for the status/load MVP plus review and rollout;
+usage visualisations are a subsequent increment. Durable load history and missing
+latency instrumentation may add 2-4 days. Re-estimate after the login/session and
+read-source decisions; no release numbers or dates are reserved.
+
+**Code starting points:** [self-service API](../gateway/llm_gateway/main.py),
+[admin console API](../gateway/llm_gateway/webadmin.py),
+worker metric parser,
+board contracts.
+Related backlog: items 8, 9, 10 and 13. Keep rate limits, quotas and scheduling changes
+separate from this read-only visibility feature.
+
+---
+
+## 15. Self-service onboarding for cluster account holders
+
+**Requested:** 2026-10-16 (owner): anyone with a valid, active the GPU cluster or the second cluster
+account may register for endpoint access to the large/medium/small tiers, manage
+their own tokens and see their own usage; the university AD login later without a rewrite.
+
+**State:** scoped in the internal user-platform plan
+Eligibility is decidable today (both heads are Centrify-joined: `getent` + `adquery`);
+identity proof = ownership-attested drop file on a login node (kernel-attested uid),
+email OTP to the AD mail as fallback; new route-only group `scheme-users`; member
+"self" scope for tokens; account store moves from `tokens.json` to Postgres.
+
+**Prerequisites:** item 8 (rate limits) and item 10 (per-user quotas) become part of
+the same release; a browser session design (item 14 release 1) lands first.
+
+**Target:** closed pilot then broad onboarding (plan section 1; versions provisional). **Effort:** 10-14 days for the pilot plus review. Owner decisions in plan section 11. Revised 2026-10-16 after review: immutable account ids, eligible/ineligible/unknown, assurance levels, one authoritative store, account-wide limits with reservation.
+
+---
+
+## 16. Worker load history and advanced user statistics
+
+**Requested:** 2026-10-16 (owner): users monitor their own input/output tokens and
+advanced statistics; a dashboard of inference-server load, current and historical,
+saturation and queue depth.
+
+**State:** item 14 covers the read-only status/usage/load view; this item adds what
+item 14 deferred: a gateway-side 15 s collector (reusing benchboard's head-side curl sweep, under a
+Postgres lease) writing bounded samples (schema v8) with 48 h / 30 d / 1 y roll-ups
+that keep histogram bucket sums and queue peaks, and per-request TTFB / first-token /
+boot-wait / gateway-wait timings, streaming flag, finish reason and error class. Panels
+and definitions (saturation needs measured limit or sustained queue; KV > 90 % is
+pressure, not saturation) in the internal user-platform plan
+
+**Target:** monitoring expansion phase (can run alongside onboarding; versions provisional); request id, usage-quality field and separated timings land in the foundation. **Effort:** 5-8 days.
+
+---
+
+## 17. Pre-cutover replacement verification
+
+**Requested:** 2026-10-20. Run synthetic checks against a new worker before moving
+endpoint traffic; require manual sign-off for model/backend changes.
+
+**State:** built for review on `feature/precutover-verification`, disabled by default,
+not tagged or deployed. [Design and runbook](REPLACEMENT_VERIFICATION.md).
+Worker-side quarantine persists through gateway failures. Keyed single-model text
+replacements run bounded protocol/configuration checks, then wait for approval bound
+to the exact report, configuration and worker incarnation. This initial version
+requires manual approval for same-model replacements too. course-101 is excluded.
+
+**Deferred:** automatic approval of proven-identical replacements, direct tier alias
+migration between differently named models, deterministic/long-context evaluations,
+and statistical performance acceptance gates. Current performance observations are
+advisory. Real SGLang/vLLM adapter rehearsals remain an activation gate.
 
 ---
 

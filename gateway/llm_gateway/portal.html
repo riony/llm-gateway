@@ -1,0 +1,776 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>llm-gateway portal</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { color-scheme: dark; }
+  body { font: 14px/1.5 system-ui, sans-serif; background:#111418; color:#d7dde4;
+         max-width: 1100px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.3rem; } h2 { font-size: 1.05rem; margin-top: 1.5rem;
+       border-bottom: 1px solid #2a3038; padding-bottom: .3rem; }
+  table { border-collapse: collapse; width: 100%; margin-top: .6rem; }
+  th, td { text-align: left; padding: .35rem .6rem; border-bottom: 1px solid #22272e; }
+  th { color: #8b98a5; font-weight: 600; font-size: .8rem; text-transform: uppercase; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  input, select, button { background:#1b2129; color:#d7dde4; border:1px solid #2e3742;
+         border-radius: 6px; padding: .35rem .6rem; font: inherit; }
+  button { cursor: pointer; } button:hover { border-color: #4f8cc9; }
+  .bar { display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; margin: .8rem 0; }
+  .muted { color: #8b98a5; } .ok { color:#6fbf73; } .bad { color:#e07a7a; } .warn { color:#e0b97a; }
+  .pill { background:#232b35; border-radius: 10px; padding: .05rem .55rem; font-size:.78rem; }
+  .pill.ready { background:#1d3b25; color:#8fd79a; } .pill.booting { background:#3b331d; color:#e0c97a; }
+  .pill.cold { background:#232b35; } .pill.unavailable { background:#3b1d1d; color:#e07a7a; }
+  .pill.unknown { background:#2a2a2a; color:#8b98a5; }
+  .tabs { display: flex; gap: .3rem; margin: 1rem 0; border-bottom: 2px solid #2a3038; }
+  .tab { padding: .5rem 1rem; cursor: pointer; border-radius: 6px 6px 0 0; color:#8b98a5; }
+  .tab.active { background:#1b2129; color:#4f8cc9; border-bottom: 2px solid #4f8cc9; }
+  .tabpan { display: none; } .tabpan.active { display: block; }
+  #err { color:#e07a7a; margin-left:.5rem; }
+  .cards { display:grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap:.6rem; margin:.6rem 0; }
+  .card { background:#1b2129; border:1px solid #2e3742; border-radius:8px; padding:.6rem .8rem; }
+  .card .v { font-size:1.3rem; font-variant-numeric: tabular-nums; } .card .k { color:#8b98a5; font-size:.78rem; }
+  .spark { display:flex; align-items:flex-end; gap:2px; height:60px; margin:.4rem 0; }
+  .spark div { flex:1; background:#4f8cc9; min-width:3px; }
+  small { color:#8b98a5; }
+  #banner { display:none; background:#3b1d1d; border:1px solid #c94f4f; color:#ff9c9c; padding:.5rem .8rem;
+            border-radius:6px; margin:.6rem 0; }
+  .disconnected .pill.ready, .disconnected .pill.booting { filter: grayscale(1); opacity:.6; }
+  pre { background:#1b2129; border:1px solid #2e3742; border-radius:6px; padding:.6rem .8rem; white-space:pre-wrap; }
+  #aup-body, #rep-body, #policy-body { max-height: 18rem; overflow:auto; }
+  .tokenbox { background:#1d3b25; border:1px solid #3f8f4f; border-radius:6px; padding:.6rem .8rem; margin:.6rem 0; }
+  .tokenbox code { word-break: break-all; font-size: 1rem; }
+  .table-wrapper { overflow: auto; max-inline-size: 100%; max-block-size: min(460px, 75vh); container-type: inline-size; }
+  .table-wrapper thead { position: sticky; inset-block-start: 0; z-index: 1; background: #111418; }
+  .hm-grid { display: grid; grid-template-columns: 3rem repeat(24, minmax(18px, 1fr)); gap: 2px; align-items: center;
+             margin: .5rem 0; font-size: .72rem; font-variant-numeric: tabular-nums; overflow-x: auto; }
+  .hm-hdr { text-align: center; color: #8b98a5; padding-bottom: 2px; }
+  .hm-day { color: #8b98a5; font-weight: 600; padding-right: .3rem; }
+  .hm-cell { height: 20px; border-radius: 3px; background: #1b2129; border: 1px solid #22272e; }
+</style></head><body>
+<h1>llm-gateway <span class="muted">portal</span></h1>
+
+<div id="newtok" class="tokenbox" style="display:none">
+    <b>Your new token</b> (shown once: copy it now; the portal cannot show it again):<br>
+    <code id="newtok-v"></code> <button onclick="copyTok()">Copy</button>
+    <span class="muted" id="newtok-exp"></span>
+    <div id="newtok-warn" class="warn"></div>
+    <div><small>Use it as <code>Authorization: Bearer &lt;token&gt;</code>. Keep it private; do not share it with anyone.</small></div>
+  </div>
+<div id="policy" class="tokenbox" style="display:none; background:#3b331d; border-color:#e0b97a">
+  <b>The acceptable use policy has changed.</b> Your token works again once you accept the current version
+  (<span id="policy-ver"></span>).
+  <details><summary>Read the policy</summary><pre id="policy-body"></pre></details>
+  <div class="bar"><button onclick="acceptPolicy()">I accept this policy</button><span id="policy-msg"></span></div>
+</div>
+
+<div id="login">
+  <p class="muted">Sign in with your API token to see the models you can use and your own usage.
+     The token is sent once and never stored by this page; the session is read-only.</p>
+  <form class="bar" onsubmit="login(event)">
+    <input id="tok" type="password" placeholder="lgw_…" size="40" autocomplete="off">
+    <button type="submit">Sign in</button><span id="err"></span>
+  </form>
+  <div id="reg" style="display:none">
+    <h2>Register for the free scheme</h2>
+    <p class="muted" id="reg-intro"></p>
+    <details><summary>Acceptable use policy <span id="aup-ver" class="muted"></span></summary><pre id="aup-body"></pre></details>
+    <p><label><input type="checkbox" id="aup-ok"> I have read and accept this policy</label></p>
+    <form class="bar" onsubmit="regStart(event)">
+      <input id="reg-user" placeholder="your cluster account name" size="28" autocomplete="username">
+      <button type="submit">Get a proof code</button><span id="reg-err" class="bad"></span>
+    </form>
+  </div>
+</div>
+
+<div id="reg-step2" style="display:none">
+  <h2 id="reg-step2-title">Prove your cluster login</h2>
+  <p>On a login node of <b>one</b> of these clusters, run the command for that cluster (it creates an empty
+     private file; nothing is read from it). The code works only in this browser and expires in
+     <span id="reg-exp"></span> minutes. Only run a command that this page showed you.</p>
+  <pre id="reg-cmds"></pre>
+  <div class="bar"><button onclick="regVerify()">I have run it: check</button>
+    <button onclick="regCancel()">Cancel</button><span id="reg-msg"></span></div>
+</div>
+
+<div id="app" style="display:none">
+  <div class="bar">
+    <span id="who"></span>
+    <span class="pill" id="mode-pill">read-only</span>
+    <span class="muted" id="age"></span>
+    <span style="flex:1"></span>
+    <button onclick="refresh()">Refresh</button>
+    <button onclick="logout(false)">Sign out</button>
+    <button onclick="logout(true)" title="End every portal session of this account on this gateway">Sign out on this gateway</button>
+  </div>
+  <div id="banner" role="alert"></div>
+  <div class="tabs" id="tabbar">
+    <div class="tab active" data-tab="status" onclick="showTab('status')">Status</div>
+    <div class="tab" data-tab="usage" onclick="showTab('usage')">My usage</div>
+    <div class="tab" id="tab-group" data-tab="group-usage" style="display:none" onclick="showTab('group-usage')">Group analytics</div>
+    <div class="tab" id="tab-account" data-tab="account" style="display:none" onclick="showTab('account')">Account</div>
+    <div class="tab" data-tab="help" onclick="showTab('help')">Help</div>
+  </div>
+
+  <div id="status" class="tabpan active">
+    <h2>Models you can use</h2>
+    <div tabindex="0" role="region" aria-label="Models you can use" class="table-wrapper">
+    <table><thead><tr><th>Name</th><th>State</th><th>Boot</th><th class="num">Ready workers</th><th class="num">Your gateway's open requests</th></tr></thead>
+    <tbody id="models"></tbody></table>
+    </div>
+    <p><small id="status-notes"></small></p>
+  </div>
+
+  <div id="usage" class="tabpan">
+    <div class="bar">
+      <label>Range <select id="range" onchange="onUsageRangeChange()">
+        <option value="1h">1 hour</option><option value="24h" selected>24 hours</option>
+        <option value="7d">7 days</option><option value="30d">30 days</option>
+        <option value="custom">Custom dates (SGT)</option></select></label>
+      <label>Bucket <select id="bucket" onchange="loadUsage()">
+        <option value="hour" selected>hour</option><option value="day">day (SGT)</option></select></label>
+      <span id="usage-custom-wrap" style="display:none">
+        <label>From <input type="date" id="usage-since"></label>
+        <label>To <input type="date" id="usage-until"></label>
+        <button type="button" onclick="applyCustomUsageRange()">Apply</button>
+      </span>
+      <button type="button" id="usage-csv-btn" onclick="downloadUsageCsv()">Export CSV</button>
+      <span class="muted" id="usage-src"></span>
+    </div>
+    <div class="cards" id="cards"></div>
+    <div class="spark" id="spark"></div>
+    <h2>By model</h2>
+    <div tabindex="0" role="region" aria-label="Usage by model" class="table-wrapper">
+    <table><thead><tr><th>Model</th><th class="num">Requests</th><th class="num">Prompt</th><th class="num">of which cached</th>
+      <th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th><th class="num">Latency p50 / p95 ms</th><th class="num">TTFT p50 / p95 ms</th></tr></thead>
+    <tbody id="bymodel"></tbody></table>
+    </div>
+    <h2>By token</h2>
+    <div tabindex="0" role="region" aria-label="Usage by token" class="table-wrapper">
+    <table><thead><tr><th>Token prefix</th><th>Label</th><th class="num">Requests</th><th class="num">Prompt</th><th class="num">of which cached</th><th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th></tr></thead>
+    <tbody id="bytoken"></tbody></table>
+    </div>
+    <div class="bar" style="margin-top:1.2rem">
+      <h2 style="margin:0;border:none;padding:0">Activity heatmap (Asia/Singapore, UTC+8)</h2>
+      <label class="muted">Metric <select id="hm-metric" onchange="renderUserHeatmap()">
+        <option value="requests" selected>Requests</option><option value="tokens">Total tokens</option></select></label>
+    </div>
+    <div id="usage-heatmap"></div>
+    <h2>Quality and errors</h2>
+    <p id="quality" class="muted"></p>
+    <p><small id="usage-notes"></small></p>
+  </div>
+
+  <div id="group-usage" class="tabpan">
+    <div class="bar">
+      <label id="grp-sel-wrap" style="display:none">Group <select id="grp-select" onchange="loadGroupUsage()"></select></label>
+      <span id="grp-fixed" class="pill" style="display:none"></span>
+      <label>Range <select id="grp-range" onchange="onGroupRangeChange()">
+        <option value="1h">1 hour</option><option value="24h">24 hours</option>
+        <option value="7d" selected>7 days</option><option value="30d">30 days</option>
+        <option value="custom">Custom dates (SGT)</option></select></label>
+      <label>Bucket <select id="grp-bucket" onchange="loadGroupUsage()">
+        <option value="hour">hour</option><option value="day" selected>day (SGT)</option></select></label>
+      <span id="grp-custom-wrap" style="display:none">
+        <label>From <input type="date" id="grp-since"></label>
+        <label>To <input type="date" id="grp-until"></label>
+        <button type="button" onclick="applyCustomGroupRange()">Apply</button>
+      </span>
+      <button type="button" id="grp-csv-btn" onclick="downloadGroupUsageCsv()">Export CSV</button>
+      <span class="muted" id="grp-usage-src"></span>
+    </div>
+    <div class="cards" id="grp-cards"></div>
+    <div class="spark" id="grp-spark"></div>
+    <div id="grp-bygroup-sec" style="display:none">
+      <h2>By group</h2>
+      <div tabindex="0" role="region" aria-label="Usage by group" class="table-wrapper">
+      <table><thead><tr><th>Group</th><th class="num">Active users</th><th class="num">Requests</th><th class="num">Prompt</th>
+        <th class="num">of which cached</th><th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th>
+        <th class="num">Latency p50 / p95 ms</th><th class="num">TTFT p50 / p95 ms</th></tr></thead>
+      <tbody id="grp-bygroup"></tbody></table>
+      </div>
+    </div>
+    <h2>By user</h2>
+    <div tabindex="0" role="region" aria-label="Group usage by user" class="table-wrapper">
+    <table><thead><tr><th>Group</th><th>User</th><th>Display name</th><th class="num">Requests</th><th class="num">Prompt</th>
+      <th class="num">of which cached</th><th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th>
+      <th class="num">Latency p50 / p95 ms</th><th class="num">TTFT p50 / p95 ms</th></tr></thead>
+    <tbody id="grp-byuser"></tbody></table>
+    </div>
+    <h2>By model / tier</h2>
+    <div tabindex="0" role="region" aria-label="Group usage by model" class="table-wrapper">
+    <table><thead><tr><th>Model</th><th class="num">Requests</th><th class="num">Prompt</th><th class="num">of which cached</th>
+      <th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th><th class="num">Latency p50 / p95 ms</th><th class="num">TTFT p50 / p95 ms</th></tr></thead>
+    <tbody id="grp-bymodel"></tbody></table>
+    </div>
+    <h2>By day (Asia/Singapore)</h2>
+    <div tabindex="0" role="region" aria-label="Group usage by day" class="table-wrapper">
+    <table><thead><tr><th>Date (SGT)</th><th class="num">Requests</th><th class="num">Prompt</th><th class="num">of which cached</th>
+      <th class="num">Completion</th><th class="num">Total tokens</th><th class="num">Errors</th><th class="num">Latency p50 / p95 ms</th><th class="num">TTFT p50 / p95 ms</th></tr></thead>
+    <tbody id="grp-byday"></tbody></table>
+    </div>
+    <div class="bar" style="margin-top:1.2rem">
+      <h2 style="margin:0;border:none;padding:0">Group activity heatmap (Asia/Singapore, UTC+8)</h2>
+      <label class="muted">Metric <select id="grp-hm-metric" onchange="renderGroupHeatmap()">
+        <option value="requests" selected>Requests</option><option value="tokens">Total tokens</option></select></label>
+    </div>
+    <div id="grp-heatmap"></div>
+    <h2>Quality and errors</h2>
+    <p id="grp-quality" class="muted"></p>
+    <p><small id="grp-usage-notes"></small></p>
+  </div>
+
+  <div id="account" class="tabpan">
+    <h2>Your scheme account</h2>
+    <table><tbody id="acct"></tbody></table>
+    <div class="bar">
+      <button onclick="regReplace()">Replace my token</button>
+      <button onclick="revokeTok()" title="Needs a cluster-login proof within the last 15 minutes">Revoke my token</button>
+      <span id="acct-msg"></span>
+    </div>
+    <div id="replace-pane" style="display:none">
+      <h2>Replace my token</h2>
+      <p>Replacing your token records your acceptance of the acceptable use policy in force,
+         version <b id="rep-ver"></b>. Read it first:</p>
+      <pre id="rep-body"></pre>
+      <p><label><input type="checkbox" id="rep-ok"> I have read and accept this policy</label></p>
+      <div class="bar"><button onclick="regReplaceGo()">Get a proof code</button>
+        <button onclick="regReplaceCancel()">Cancel</button><span id="rep-msg" class="bad"></span></div>
+    </div>
+    <p><small>Replacing issues a new token after a fresh cluster-login proof and revokes the old one at once.
+       One token per person; it is valid for <span id="acct-days"></span> days.</small></p>
+  </div>
+
+  <div id="help" class="tabpan">
+    <h2>Using the endpoint</h2>
+    <p>Base URL: <code id="base"></code> &mdash; OpenAI-compatible (<code>/v1/chat/completions</code>, <code>/v1/models</code>)
+       and Anthropic-compatible (<code>/v1/messages</code>). Send your token as <code>Authorization: Bearer lgw_…</code>.</p>
+    <p>Every response carries an <code>x-request-id</code> header. Quote it when you ask for help about a request;
+       nobody needs the content of the request to find it.</p>
+    <p>A model shown as <b>cold</b> starts on your first generation request (expect a wait); <b>unavailable</b> means
+       a shared model has no running worker and your group cannot start it; <b>unknown</b> means the gateway's view
+       is stale right now.</p>
+  </div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let CSRF = '', TIMER = null, CLOCK = null, GEN = 0, SCHEME = null, ME = null;
+// ACTS counts the person's explicit account actions (sign in, sign out, register, revoke).
+// A just-issued token is re-shown only when THIS registration's automatic sign-in failed and
+// no explicit action came after it; a sign-out or another sign-in always erases it
+// (review of 22cebfa, finding 1).
+let ACTS = 0;
+// the policy text each flow DISPLAYED: acceptance sends exactly what the person read
+// (review of 22cebfa, finding 3)
+let REG_AUP = null, POLICY_SHOWN = null, REP_SHOWN = null;
+// The policy a flow accepts is bound to the text it rendered: {version, sha256} are taken
+// from the same object whose body is shown, and the page checks that the body hashes to
+// that sha256 (review of 6b3704d: replacement accepted a version the person had only seen
+// the number of). A browser that cannot check (no SubtleCrypto: an insecure context, i.e.
+// the portal reached over plain HTTP from another host) is never offered a policy to
+// accept (review of 88f9aee): every acceptance flow then stays closed.
+async function boundPolicy(aup) {
+  if (!aup || !(window.crypto && crypto.subtle)) return null;
+  try {
+    const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(aup.body));
+    const hex = Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, '0')).join('');
+    if (hex !== aup.sha256) return null;
+  } catch (e) { return null; }
+  return {version: aup.version, sha256: aup.sha256};
+}
+// GEN: the authentication generation. Every response is checked against the GEN it was
+// requested under; a response from before a sign-out / sign-in never touches the page
+// (review of 63161ba, finding 1).
+// what was last shown, and when (browser clock): a failed refresh keeps it on screen,
+// visibly disconnected, and the displayed age keeps advancing (review of a5881e8, finding 7)
+const LAST = {statusAt: null, snapshotAge: null, serverStale: false, errors: {}};
+let LAST_USER_HM = null, LAST_GRP_HM = null;
+const REQ_SEQ = {status: 0, usage: 0, 'group-usage': 0, account: 0};
+const REQ_CTL = {};
+function cancelChannel(name) {
+  REQ_SEQ[name] = (REQ_SEQ[name] || 0) + 1;
+  if (REQ_CTL[name]) { try { REQ_CTL[name].abort(); } catch (e) {} delete REQ_CTL[name]; }
+}
+function isCurrent(name, req) {
+  return !!req && req.gen === GEN && req.seq === REQ_SEQ[name] && !(req.signal && req.signal.aborted);
+}
+function beginRequest(name) {
+  cancelChannel(name);
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (ctl) REQ_CTL[name] = ctl;
+  return {gen: GEN, seq: REQ_SEQ[name], signal: ctl ? ctl.signal : undefined};
+}
+function checkCurrent(name, req) {
+  if (!isCurrent(name, req)) throw new Error('stale');
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function fmt(n) { return n == null ? '–' : Number(n).toLocaleString(); }
+async function api(path, opts, chan, req) {
+  const gen = GEN;
+  const o = Object.assign({credentials: 'same-origin', headers: {}}, opts || {});
+  if (o.method === 'POST') o.headers['x-csrf'] = CSRF;
+  const r = await fetch('/portal/api/' + path, o);
+  if (gen !== GEN) throw new Error('stale');            // the session changed meanwhile
+  if (chan && req) checkCurrent(chan, req);
+  if (r.status === 401) { showLogin(); throw new Error('signed out'); }
+  if (!r.ok) {
+    const j = await r.json().catch(() => ({}));
+    if (gen !== GEN) throw new Error('stale');
+    if (chan && req) checkCurrent(chan, req);
+    throw apiError(j, r.status);
+  }
+  const data = await r.json();
+  if (gen !== GEN) throw new Error('stale');
+  if (chan && req) checkCurrent(chan, req);
+  return data;
+}
+function apiError(j, status) {
+  const e = new Error(j.message || j.detail || status); e.code = j.error || ''; return e;
+}
+const POLICY_CONFLICT = ['aup_not_in_force', 'aup_text_mismatch'];
+function hideToken() {
+  for (const id of ['newtok-v', 'newtok-exp', 'newtok-warn']) $(id).textContent = '';
+  $('newtok').style.display = 'none';
+}
+function showToken(t) {
+  $('newtok-v').textContent = t.token;
+  $('newtok-exp').textContent = 'expires ' + when(t.expires_at) + (t.replaced ? ' · your previous token is revoked' : '');
+  $('newtok-warn').textContent = t.warning || '';
+  $('newtok').style.display = 'block';
+}
+function clearPage() {
+  // nothing of a previous session may remain visible or retained (review of 63161ba)
+  GEN += 1; CSRF = '';
+  for (const k of Object.keys(REQ_SEQ)) cancelChannel(k);
+  LAST.statusAt = null; LAST.snapshotAge = null; LAST.serverStale = false; LAST.errors = {};
+  LAST_USER_HM = null; LAST_GRP_HM = null;
+  for (const id of ['who', 'age', 'models', 'cards', 'spark', 'bymodel', 'bytoken', 'usage-heatmap',
+                    'quality', 'usage-src', 'status-notes', 'usage-notes', 'grp-cards', 'grp-spark',
+                    'grp-bygroup', 'grp-byuser', 'grp-bymodel', 'grp-byday', 'grp-heatmap',
+                    'grp-quality', 'grp-usage-src', 'grp-usage-notes', 'grp-select', 'grp-fixed',
+                    'banner', 'base', 'acct', 'acct-msg', 'reg-cmds', 'reg-msg', 'reg-err', 'policy-msg']) $(id).textContent = '';
+  hideToken();                     // always: a secret never outlives the page state it belongs to
+  POLICY_SHOWN = null; REP_SHOWN = null; $('rep-ok').checked = false;
+  for (const id of ['rep-ver', 'rep-body', 'rep-msg']) $(id).textContent = '';
+  $('replace-pane').style.display = 'none';
+  $('reg-step2').style.display = 'none'; $('tab-account').style.display = 'none'; $('tab-group').style.display = 'none';
+  $('grp-sel-wrap').style.display = 'none'; $('grp-fixed').style.display = 'none'; $('grp-bygroup-sec').style.display = 'none';
+  $('usage-custom-wrap').style.display = 'none'; $('grp-custom-wrap').style.display = 'none';
+  $('range').value = '24h'; $('grp-range').value = '7d';
+  $('policy').style.display = 'none';
+  showTab('status');
+  ME = null;
+  $('banner').style.display = 'none'; document.body.classList.remove('disconnected');
+}
+function showLogin() { clearPage(); $('app').style.display = 'none'; $('login').style.display = ''; if (TIMER) clearInterval(TIMER); if (CLOCK) clearInterval(CLOCK); loadScheme(); }
+function banner() {
+  const errs = Object.entries(LAST.errors).filter(([, e]) => e);
+  const b = $('banner');
+  if (!errs.length) { b.style.display = 'none'; b.textContent = ''; document.body.classList.remove('disconnected'); return; }
+  b.textContent = 'Disconnected: ' + errs.map(([k, e]) => `${k} (${e})`).join('; ') + '. Showing the last data received.';
+  b.style.display = 'block'; document.body.classList.add('disconnected');
+}
+function tickAge() {
+  if (LAST.statusAt == null) { $('age').textContent = 'no snapshot yet'; return; }
+  const secs = Math.round(LAST.snapshotAge + (Date.now() - LAST.statusAt) / 1000);
+  $('age').textContent = `snapshot ${secs} s old` + (LAST.serverStale ? ' (stale)' : '') + (LAST.errors.status ? ' (disconnected)' : '');
+}
+async function login(ev) {
+  ev.preventDefault(); $('err').textContent = '';
+  const tok = $('tok').value.trim(); $('tok').value = '';
+  ACTS += 1;
+  clearPage();
+  try {
+    const r = await fetch('/portal/api/login', {method: 'POST', credentials: 'same-origin',
+      headers: {'Content-Type': 'application/json'}, body: JSON.stringify({token: tok})});
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.status);
+    CSRF = (await r.json()).csrf;
+    await start();
+  } catch (e) { $('err').textContent = String(e.message || e); }
+}
+async function start() {
+  const gen = GEN;
+  const me = await api('me');
+  CSRF = me.csrf; ME = me;
+  $('who').textContent = `${me.user} · ${me.group} · ${me.role}` + (me.token_label ? ` · ${me.token_label}` : '');
+  $('tab-account').style.display = me.scheme ? '' : 'none';
+  $('tab-group').style.display = me.can_view_group_usage ? '' : 'none';
+  if (me.can_view_group_usage) {
+    if (me.is_superadmin) {
+      const groups = Array.isArray(me.available_groups) ? me.available_groups : [];
+      $('grp-select').innerHTML = ['<option value="*">All groups (*)</option>'].concat(
+        groups.map(g => `<option value="${esc(g)}"${g === me.group ? ' selected' : ''}>${esc(g)}</option>`)
+      ).join('');
+      $('grp-sel-wrap').style.display = '';
+      $('grp-fixed').style.display = 'none';
+    } else {
+      $('grp-fixed').textContent = `Group: ${me.group}`;
+      $('grp-fixed').style.display = '';
+      $('grp-sel-wrap').style.display = 'none';
+    }
+  }
+  $('mode-pill').textContent = me.scheme ? 'scheme account' : 'read-only';
+  if (me.policy_required) showPolicy();
+  $('base').textContent = location.origin;
+  $('login').style.display = 'none'; $('app').style.display = '';
+  await refresh();
+  if (gen !== GEN) return;          // signed out (or in as someone else) meanwhile
+  if (TIMER) clearInterval(TIMER);
+  TIMER = setInterval(() => { if (!document.hidden) refresh(); }, 30000);
+  if (CLOCK) clearInterval(CLOCK);
+  CLOCK = setInterval(tickAge, 1000);
+}
+async function runChannel(name, fn) {
+  const req = beginRequest(name);
+  try {
+    await fn(req);
+    if (!isCurrent(name, req)) return;
+    LAST.errors[name] = null;
+  } catch (e) {
+    if ((e && e.name === 'AbortError') || (e && (e.message === 'signed out' || e.message === 'stale')) || !isCurrent(name, req)) return;
+    LAST.errors[name] = String((e && e.message) || e);
+  }
+  banner(); tickAge();
+}
+async function guarded(name, fn) {
+  return fn();
+}
+async function refresh() {
+  const jobs = [guarded('status', loadStatus), guarded('usage', loadUsage)];
+  if (ME && ME.can_view_group_usage) jobs.push(guarded('group-usage', loadGroupUsage));
+  if (ME && ME.scheme) jobs.push(guarded('account', loadAccount));
+  await Promise.all(jobs);
+}
+async function loadStatus() {
+  return runChannel('status', async req => {
+    const s = await api('status', {signal: req.signal}, 'status', req);
+    LAST.statusAt = Date.now(); LAST.snapshotAge = s.snapshot_age_s == null ? 0 : s.snapshot_age_s; LAST.serverStale = !!s.stale || s.snapshot_age_s == null;
+    $('models').innerHTML = s.models.map(m => `<tr><td>${esc(m.id)}</td>
+      <td><span class="pill ${esc(m.state)}">${esc(m.state)}</span></td><td class="muted">${esc(m.boot)}</td>
+      <td class="num">${fmt(m.ready_workers)}${m.booting_workers ? ' <span class="warn">+' + m.booting_workers + ' booting</span>' : ''}</td>
+      <td class="num">${fmt(m.gateway_inflight)}</td></tr>`).join('') || '<tr><td colspan=5 class="muted">no models</td></tr>';
+    $('status-notes').textContent = (s.notes || []).join(' · ');
+  });
+}
+function pct(o) { return o && o.n ? `${fmt(o.p50)} / ${fmt(o.p95)} <small>(n=${o.n})</small>` : '–'; }
+function renderHeatmap(elId, hm, metric) {
+  const el = $(elId);
+  if (!el || !hm || !Array.isArray(hm.days)) { if (el) el.textContent = ''; return; }
+  const mat = (metric === 'tokens' ? hm.tokens : hm.requests) || [];
+  let maxVal = 0;
+  for (const row of mat) for (const v of (row || [])) if (v > maxVal) maxVal = v;
+  const hdrs = ['<div class="hm-hdr">SGT</div>'].concat(
+    Array.from({length: 24}, (_, h) => `<div class="hm-hdr">${String(h).padStart(2, '0')}</div>`)
+  );
+  const cells = [];
+  hm.days.forEach((day, dIdx) => {
+    cells.push(`<div class="hm-day">${esc(day)}</div>`);
+    const row = mat[dIdx] || [];
+    for (let h = 0; h < 24; h++) {
+      const v = Number(row[h] || 0);
+      const alpha = maxVal > 0 && v > 0 ? (0.18 + 0.82 * (v / maxVal)).toFixed(2) : '0';
+      const bg = v > 0 ? ` style="background:rgba(79,140,201,${alpha})"` : '';
+      const unit = metric === 'tokens' ? 'tokens' : 'requests';
+      cells.push(`<div class="hm-cell"${bg} title="${esc(day)} ${String(h).padStart(2, '0')}:00 SGT: ${fmt(v)} ${unit}"></div>`);
+    }
+  });
+  el.innerHTML = `<div class="hm-grid">${hdrs.concat(cells).join('')}</div>`;
+}
+function renderUserHeatmap() { renderHeatmap('usage-heatmap', LAST_USER_HM, $('hm-metric').value); }
+function renderGroupHeatmap() { renderHeatmap('grp-heatmap', LAST_GRP_HM, $('grp-hm-metric').value); }
+function usageQueryParams() {
+  const r = $('range').value, b = encodeURIComponent($('bucket').value);
+  if (r === 'custom') {
+    const s = $('usage-since').value, u = $('usage-until').value;
+    if (s && u) return `since=${encodeURIComponent(s)}&until=${encodeURIComponent(u)}&bucket=${b}`;
+    return `range=24h&bucket=${b}`;
+  }
+  return `range=${encodeURIComponent(r)}&bucket=${b}`;
+}
+function onUsageRangeChange() {
+  const custom = $('range').value === 'custom';
+  $('usage-custom-wrap').style.display = custom ? '' : 'none';
+  if (custom) cancelChannel('usage');
+  else guarded('usage', loadUsage);
+}
+function applyCustomUsageRange() { guarded('usage', loadUsage); }
+function downloadUsageCsv() { location.href = '/portal/api/usage.csv?' + usageQueryParams(); }
+function groupUsageQueryParams() {
+  const grp = ME && ME.is_superadmin ? ($('grp-select').value || ME.group) : (ME ? ME.group : '');
+  const r = $('grp-range').value, b = encodeURIComponent($('grp-bucket').value);
+  const gParam = `group=${encodeURIComponent(grp)}`;
+  if (r === 'custom') {
+    const s = $('grp-since').value, u = $('grp-until').value;
+    if (s && u) return `${gParam}&since=${encodeURIComponent(s)}&until=${encodeURIComponent(u)}&bucket=${b}`;
+    return `${gParam}&range=7d&bucket=${b}`;
+  }
+  return `${gParam}&range=${encodeURIComponent(r)}&bucket=${b}`;
+}
+function onGroupRangeChange() {
+  const custom = $('grp-range').value === 'custom';
+  $('grp-custom-wrap').style.display = custom ? '' : 'none';
+  if (custom) cancelChannel('group-usage');
+  else guarded('group-usage', loadGroupUsage);
+}
+function applyCustomGroupRange() { guarded('group-usage', loadGroupUsage); }
+function downloadGroupUsageCsv() { location.href = '/portal/api/group-usage.csv?' + groupUsageQueryParams(); }
+async function loadUsage() {
+  return runChannel('usage', async req => {
+    const u = await api('usage?' + usageQueryParams(), {signal: req.signal}, 'usage', req);
+    $('usage-src').textContent = `source: ${u.source}${u.partial ? ' (partial: this gateway only)' : ''}${u.truncated ? ' (truncated)' : ''} · as of ${when(u.as_of)} (${u.timezone})`;
+    const t = u.total;
+    $('cards').innerHTML = [
+      ['Requests', fmt(t.requests)],
+      ['Prompt tokens', fmt(t.prompt_tokens)],
+      ['of which cached', fmt(t.cached_tokens)],
+      ['Completion tokens', fmt(t.completion_tokens)],
+      ['Total tokens', fmt(t.total_tokens)],
+      ['Errors', fmt(t.errors)],
+      ['Latency p50 / p95 ms', pct(t.latency_ms)],
+      ['TTFT p50 / p95 ms', pct(t.ttft_ms)]
+    ].map(([k, v]) => `<div class="card"><div class="v">${v}</div><div class="k">${k}</div></div>`).join('');
+    const max = Math.max(1, ...u.buckets.map(b => b.requests));
+    $('spark').innerHTML = u.buckets.map(b => `<div style="height:${Math.round(b.requests / max * 100)}%" title="${b.date_sgt || new Date(b.ts * 1000).toLocaleString()}: ${b.requests} requests, ${fmt(b.total_tokens)} tokens"></div>`).join('');
+    $('bymodel').innerHTML = Object.entries(u.by_model).map(([m, a]) => `<tr><td>${esc(m)}</td><td class="num">${fmt(a.requests)}</td>
+      <td class="num">${fmt(a.prompt_tokens)}</td><td class="num">${fmt(a.cached_tokens)}</td><td class="num">${fmt(a.completion_tokens)}</td>
+      <td class="num">${fmt(a.total_tokens)}</td><td class="num">${fmt(a.errors)}</td><td class="num">${pct(a.latency_ms)}</td><td class="num">${pct(a.ttft_ms)}</td></tr>`).join('')
+      || '<tr><td colspan=9 class="muted">no requests in this range</td></tr>';
+    $('bytoken').innerHTML = Object.entries(u.by_token).map(([p, a]) => `<tr><td>${esc(p) || '<span class="muted">(none)</span>'}</td>
+      <td>${a.label ? esc(a.label) : '<span class="muted">(unlabelled)</span>'}</td>
+      <td class="num">${fmt(a.requests)}</td><td class="num">${fmt(a.prompt_tokens)}</td><td class="num">${fmt(a.cached_tokens)}</td>
+      <td class="num">${fmt(a.completion_tokens)}</td><td class="num">${fmt(a.total_tokens)}</td><td class="num">${fmt(a.errors)}</td></tr>`).join('')
+      || '<tr><td colspan=8 class="muted">no token activity in this range</td></tr>';
+    LAST_USER_HM = u.heatmap || null;
+    renderUserHeatmap();
+    const q = u.usage_quality, e = u.errors_by_class;
+    $('quality').textContent = `usage reported: ${fmt(q.reported)} · unreported: ${fmt(q.unreported)} · unknown (older records): ${fmt(q.unknown)}` +
+      (Object.keys(e).length ? ` · errors (recorded requests): ` + Object.entries(e).map(([k, v]) => `${k} ${v}`).join(', ') : '');
+    $('usage-notes').textContent = (u.notes || []).join(' · ');
+  });
+}
+async function loadGroupUsage() {
+  if (!ME || !ME.can_view_group_usage) return;
+  return runChannel('group-usage', async req => {
+    const u = await api('group-usage?' + groupUsageQueryParams(), {signal: req.signal}, 'group-usage', req);
+    $('grp-usage-src').textContent = `source: ${u.source}${u.partial ? ' (partial: this gateway only)' : ''}${u.truncated ? ' (truncated)' : ''} · as of ${when(u.as_of)} (${u.timezone})`;
+    const t = u.total;
+    $('grp-cards').innerHTML = [
+      ['Active users', fmt(u.active_users)],
+      ['Requests', fmt(t.requests)],
+      ['Prompt tokens', fmt(t.prompt_tokens)],
+      ['of which cached', fmt(t.cached_tokens)],
+      ['Completion tokens', fmt(t.completion_tokens)],
+      ['Total tokens', fmt(t.total_tokens)],
+      ['Errors', fmt(t.errors)],
+      ['Latency p50 / p95 ms', pct(t.latency_ms)],
+      ['TTFT p50 / p95 ms', pct(t.ttft_ms)]
+    ].map(([k, v]) => `<div class="card"><div class="v">${v}</div><div class="k">${k}</div></div>`).join('');
+    const max = Math.max(1, ...u.buckets.map(b => b.requests));
+    $('grp-spark').innerHTML = u.buckets.map(b => `<div style="height:${Math.round(b.requests / max * 100)}%" title="${b.date_sgt || new Date(b.ts * 1000).toLocaleString()}: ${b.requests} requests, ${fmt(b.total_tokens)} tokens"></div>`).join('');
+    const showByGroup = u.scope === 'all' || (Array.isArray(u.by_group) && u.by_group.length > 1);
+    $('grp-bygroup-sec').style.display = showByGroup ? '' : 'none';
+    $('grp-bygroup').innerHTML = (u.by_group || []).map(g => `<tr><td>${esc(g.group)}</td><td class="num">${fmt(g.active_users)}</td>
+      <td class="num">${fmt(g.requests)}</td><td class="num">${fmt(g.prompt_tokens)}</td><td class="num">${fmt(g.cached_tokens)}</td>
+      <td class="num">${fmt(g.completion_tokens)}</td><td class="num">${fmt(g.total_tokens)}</td><td class="num">${fmt(g.errors)}</td>
+      <td class="num">${pct(g.latency_ms)}</td><td class="num">${pct(g.ttft_ms)}</td></tr>`).join('')
+      || '<tr><td colspan=10 class="muted">no group activity in this range</td></tr>';
+    $('grp-byuser').innerHTML = (u.by_user || []).map(a => `<tr><td>${esc(a.group)}</td><td>${esc(a.user)}</td>
+      <td>${a.display_name ? esc(a.display_name) : '<span class="muted">(none)</span>'}</td>
+      <td class="num">${fmt(a.requests)}</td><td class="num">${fmt(a.prompt_tokens)}</td><td class="num">${fmt(a.cached_tokens)}</td>
+      <td class="num">${fmt(a.completion_tokens)}</td><td class="num">${fmt(a.total_tokens)}</td><td class="num">${fmt(a.errors)}</td>
+      <td class="num">${pct(a.latency_ms)}</td><td class="num">${pct(a.ttft_ms)}</td></tr>`).join('')
+      || '<tr><td colspan=11 class="muted">no user activity in this range</td></tr>';
+    $('grp-bymodel').innerHTML = Object.entries(u.by_model || {}).map(([m, a]) => `<tr><td>${esc(m)}</td><td class="num">${fmt(a.requests)}</td>
+      <td class="num">${fmt(a.prompt_tokens)}</td><td class="num">${fmt(a.cached_tokens)}</td><td class="num">${fmt(a.completion_tokens)}</td>
+      <td class="num">${fmt(a.total_tokens)}</td><td class="num">${fmt(a.errors)}</td><td class="num">${pct(a.latency_ms)}</td><td class="num">${pct(a.ttft_ms)}</td></tr>`).join('')
+      || '<tr><td colspan=9 class="muted">no requests in this range</td></tr>';
+    $('grp-byday').innerHTML = (u.by_day || []).map(d => `<tr><td>${esc(d.date_sgt)}</td><td class="num">${fmt(d.requests)}</td>
+      <td class="num">${fmt(d.prompt_tokens)}</td><td class="num">${fmt(d.cached_tokens)}</td><td class="num">${fmt(d.completion_tokens)}</td>
+      <td class="num">${fmt(d.total_tokens)}</td><td class="num">${fmt(d.errors)}</td><td class="num">${pct(d.latency_ms)}</td><td class="num">${pct(d.ttft_ms)}</td></tr>`).join('')
+      || '<tr><td colspan=9 class="muted">no daily activity in this range</td></tr>';
+    LAST_GRP_HM = u.heatmap || null;
+    renderGroupHeatmap();
+    const q = u.usage_quality, e = u.errors_by_class;
+    $('grp-quality').textContent = `usage reported: ${fmt(q.reported)} · unreported: ${fmt(q.unreported)} · unknown (older records): ${fmt(q.unknown)}` +
+      (Object.keys(e).length ? ` · errors (recorded requests): ` + Object.entries(e).map(([k, v]) => `${k} ${v}`).join(', ') : '');
+    $('grp-usage-notes').textContent = (u.notes || []).join(' · ');
+  });
+}
+async function logout(all) {
+  ACTS += 1;
+  try { await api(all ? 'logout-all' : 'logout', {method: 'POST'}); }
+  catch (e) { if (e.message !== 'signed out') { LAST.errors['sign-out'] = String(e.message || e); banner(); return; } }
+  showLogin();
+}
+// ---- Phase B (B1): free-scheme registration, token replacement and the account view
+function when(t) { return t ? new Date(t * 1000).toLocaleString() : '–'; }
+async function papi(path, body) {
+  // before sign-in: no CSRF secret exists yet; the x-portal header keeps cross-site forms out
+  const gen = GEN;
+  const h = {'Content-Type': 'application/json', 'x-portal': '1'};
+  const r = await fetch('/portal/api/scheme/' + path, {method: 'POST', credentials: 'same-origin', headers: h,
+                                                       body: JSON.stringify(body || {})});
+  const data = await r.json().catch(() => ({}));
+  if (gen !== GEN) throw new Error('stale');
+  if (!r.ok) throw apiError(data, r.status);
+  return data;
+}
+async function loadScheme() {
+  try {
+    const r = await fetch('/portal/api/scheme', {credentials: 'same-origin'});
+    if (!r.ok) { SCHEME = null; $('reg').style.display = 'none'; return; }
+    SCHEME = await r.json();
+  } catch (e) { SCHEME = null; $('reg').style.display = 'none'; return; }
+  if (!SCHEME.open) { $('reg').style.display = 'none'; return; }
+  $('reg').style.display = '';
+  $('reg-intro').textContent = 'Anyone with an active account on ' + SCHEME.clusters.map(c => c.name).join(' or ') +
+    ' may register' + (SCHEME.invitation_only ? ' (by invitation during the pilot)' : '') +
+    '. You prove your cluster login by creating a file there; your token is valid for ' + SCHEME.token_days + ' days.';
+  const aup = SCHEME.aup, bound = await boundPolicy(aup);
+  if (!bound) { $('reg').style.display = 'none'; return; }     // text and fingerprint disagree: never accept it
+  $('aup-ver').textContent = aup.version; $('aup-body').textContent = aup.body;
+  if (!REG_AUP || REG_AUP.sha256 !== bound.sha256) $('aup-ok').checked = false;   // a new text: read it again
+  REG_AUP = bound;
+}
+async function regStart(ev, user) {
+  if (ev) ev.preventDefault();
+  $('reg-err').textContent = ''; $('reg-msg').textContent = '';
+  if (!SCHEME || !SCHEME.aup || !REG_AUP) { $('reg-err').textContent = 'registration is not open'; return; }
+  if (!user && !$('aup-ok').checked) { $('reg-err').textContent = 'accept the policy first'; return; }
+  try {
+    const c = await papi('challenge', {username: user || $('reg-user').value.trim()});
+    $('reg-cmds').textContent = Object.entries(c.commands).map(([k, v]) => `# ${k}\n${v}`).join('\n\n');
+    $('reg-exp').textContent = Math.round(c.expires_in / 60);
+    $('reg-step2-title').textContent = c.purpose === 'replace' ? 'Prove your cluster login to replace your token'
+                                                               : 'Prove your cluster login';
+    $('reg-step2').dataset.code = c.code; $('reg-step2').style.display = '';
+  } catch (e) { if (e.message !== 'stale') (user ? $('acct-msg') : $('reg-err')).textContent = String(e.message || e); }
+}
+async function regVerify() {
+  $('reg-msg').textContent = 'checking…';
+  const act = ++ACTS;
+  let v;
+  try {
+    v = await papi('verify', {code: $('reg-step2').dataset.code, aup_version: REG_AUP.version,
+                              aup_sha256: REG_AUP.sha256});
+  } catch (e) {
+    if (e.message === 'stale') return;
+    if (POLICY_CONFLICT.includes(e.code)) {
+      // the policy changed while this page was open: show the new text, ask again; the proof
+      // file was used up, so a new code is needed
+      regCancel();
+      if (ME) {                                               // replacing from the account tab
+        REG_AUP = null;
+        await regReplace();                                   // shows the NEW text, unticked
+        $('rep-msg').textContent = 'The acceptable use policy has been updated. Read the current version, accept it, '
+                                 + 'and get a new code.';
+      } else {
+        await loadScheme();
+        $('reg-err').textContent = 'The acceptable use policy has been updated. Read the current version, accept it, '
+                                 + 'and get a new code.';
+      }
+      return;
+    }
+    $('reg-msg').textContent = String(e.message || e); return;
+  }
+  // the token exists now: show it FIRST, before anything else is awaited (review of 7f2d5a1, finding 5)
+  $('reg-step2').style.display = 'none'; $('reg-step2').dataset.code = ''; $('reg-msg').textContent = '';
+  const issued = {token: v.token, expires_at: v.expires_at, replaced: v.replaced,
+                  warning: (v.session && v.session.ok === false) ? v.session.warning : ''};
+  v.token = '';
+  showToken(issued);
+  if (v.session && v.session.ok === false) return;           // no session: the token stays on screen
+  try { await start(); } catch (e) { /* handled below */ }
+  // re-show ONLY if this registration's own automatic sign-in failed and the person has done
+  // nothing since (a sign-out or another sign-in has erased it, and it stays erased)
+  if (act === ACTS && $('app').style.display === 'none') {
+    issued.warning = 'Signing in to the portal failed; your token was issued. Copy it now; you can sign in with it later.';
+    showToken(issued);
+  }
+}
+async function showPolicy() {
+  // always the CURRENT policy, fetched now: never a copy cached before a new version came in force
+  const gen = GEN;
+  await loadSchemeQuiet();
+  if (gen !== GEN) return;                                    // signed out meanwhile
+  const aup = SCHEME && SCHEME.aup, bound = await boundPolicy(aup);
+  if (gen !== GEN) return;
+  if (!bound) { $('policy').style.display = 'none'; POLICY_SHOWN = null; return; }
+  POLICY_SHOWN = bound;
+  $('policy-ver').textContent = aup.version; $('policy-body').textContent = aup.body;
+  $('policy').style.display = 'block';
+}
+async function acceptPolicy() {
+  $('policy-msg').textContent = '';
+  if (!POLICY_SHOWN) { await showPolicy(); return; }
+  try {
+    await api('scheme/accept-policy', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({aup_version: POLICY_SHOWN.version, aup_sha256: POLICY_SHOWN.sha256})});
+    $('policy').style.display = 'none'; POLICY_SHOWN = null;
+  } catch (e) {
+    if (e.message === 'signed out' || e.message === 'stale') return;
+    if (POLICY_CONFLICT.includes(e.code)) {
+      await showPolicy();                                     // the version changed again: show it
+      $('policy-msg').textContent = 'The policy was updated again. Read version ' + (POLICY_SHOWN ? POLICY_SHOWN.version : '?')
+                                  + ' above, then accept it.';
+      return;
+    }
+    $('policy-msg').textContent = String(e.message || e);
+  }
+}
+function regCancel() { $('reg-step2').style.display = 'none'; $('reg-step2').dataset.code = ''; $('reg-cmds').textContent = ''; }
+async function regReplace() {
+  // replacement records acceptance of the policy in force: show its TEXT, fetched now, and
+  // ask for explicit acceptance of exactly that text (review of 6b3704d)
+  const gen = GEN;
+  $('acct-msg').textContent = ''; $('rep-msg').textContent = '';
+  REP_SHOWN = null; $('rep-ok').checked = false;
+  await loadSchemeQuiet();
+  const aup = SCHEME && SCHEME.aup, bound = await boundPolicy(aup);
+  if (gen !== GEN) return;                                    // signed out meanwhile
+  if (!bound) { $('replace-pane').style.display = 'none'; $('acct-msg').textContent = 'the account service is not open'; return; }
+  REP_SHOWN = bound;
+  $('rep-ver').textContent = aup.version; $('rep-body').textContent = aup.body;
+  $('replace-pane').style.display = 'block';
+}
+async function regReplaceGo() {
+  $('rep-msg').textContent = '';
+  if (!REP_SHOWN) { await regReplace(); return; }
+  if (!$('rep-ok').checked) { $('rep-msg').textContent = 'accept the policy first'; return; }
+  REG_AUP = REP_SHOWN;
+  $('replace-pane').style.display = 'none';
+  await regStart(null, ME.user);
+}
+function regReplaceCancel() {
+  REP_SHOWN = null; $('rep-ok').checked = false; $('rep-msg').textContent = ''; $('replace-pane').style.display = 'none';
+}
+async function loadSchemeQuiet() {
+  try { const r = await fetch('/portal/api/scheme', {credentials: 'same-origin'}); SCHEME = r.ok ? await r.json() : null; }
+  catch (e) { SCHEME = null; }
+}
+async function revokeTok() {
+  if (!confirm('Revoke your token? Programs using it stop working at once.')) return;
+  ACTS += 1;
+  try { await api('scheme/revoke', {method: 'POST'}); showLogin(); }
+  catch (e) { if (e.message !== 'signed out' && e.message !== 'stale') $('acct-msg').textContent = String(e.message || e); }
+}
+function copyTok() { navigator.clipboard && navigator.clipboard.writeText($('newtok-v').textContent); }
+async function loadAccount() {
+  return runChannel('account', async req => {
+    const a = await api('scheme/account', {signal: req.signal}, 'account', req);
+    const t = a.token || {};
+    const susp = Object.entries(a.suspended || {}).map(([k, v]) => `${k}: ${v}`).join('; ');
+    $('acct').innerHTML = [['Account', a.username], ['State', a.closed_at ? 'closed' : (susp ? 'suspended (' + susp + ')' : 'active')],
+      ['Token', t.prefix ? t.prefix + '…' : 'none'], ['Token expires', when(t.expires_at)], ['Last used', when(t.last_used_at)],
+      ['Policy accepted', (a.aup_acceptances || []).map(x => x.version + ' (' + when(x.accepted_at) + ')').join(', ') || '–'],
+      ['Last eligibility check', (a.eligibility || []).slice(0, 1).map(x => x.outcome + ' on ' + x.cluster + ', ' + when(x.checked_at)).join('') || '–']]
+      .map(([k, v]) => `<tr><th>${esc(k)}</th><td>${esc(v)}</td></tr>`).join('');
+    if (SCHEME) $('acct-days').textContent = SCHEME.token_days;
+  });
+}
+function showTab(name) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.toggle('active', t.dataset.tab === name));
+  document.querySelectorAll('.tabpan').forEach(p => p.classList.toggle('active', p.id === name));
+}
+api('me').then(me => { CSRF = me.csrf; start(); }).catch(() => showLogin());
+</script>
+</body></html>

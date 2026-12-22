@@ -2,8 +2,8 @@
 next submit is pinned away from the node where the start failed.
 
 2026-09-13: a crash-reboot task polled find_ready for 64133 after PBS held it ("too many
-failed attempts to run", exit -3 x21 on g03) and deleted it, blocking every further
-reboot for the 3600 s cold-start ceiling; every resubmission landed on g03 again.
+failed attempts to run", exit -3 x21 on node03) and deleted it, blocking every further
+reboot for the 3600 s cold-start ceiling; every resubmission landed on node03 again.
 No cluster, no Postgres: ssh and the registry are mocked per test."""
 import asyncio, json
 from types import SimpleNamespace
@@ -56,10 +56,10 @@ def test_start_failure_classification(status, dead):
 def test_pbs_job_status_parses_qstat_json(tmp_path):
     cfg, _ = _cfg(tmp_path)
     js = json.dumps({"Jobs": {"64133.PBS_SERVER": {"job_state": "H", "comment": HELD, "run_count": 21,
-                                             "estimated": {"exec_vnode": "(COMPUTE_NODE_g03:ncpus=48:ngpus=4)"}}}})
+                                             "estimated": {"exec_vnode": "(node03:ncpus=48:ngpus=4)"}}}})
     reg = _reg(cfg, (0, js, ""))
     st = _run(reg.pbs_job_status("64133"))
-    assert st["state"] == "H" and "g03" in st["exec_vnode"]
+    assert st["state"] == "H" and "node03" in st["exec_vnode"]
     assert "qstat -x -f -F json 64133" in reg.ssh.exec_remote.call_args.args[0][-1]
     assert _run(_reg(cfg, (0, "not json", "")).pbs_job_status("64133")) is None
 
@@ -67,10 +67,10 @@ def test_pbs_job_status_parses_qstat_json(tmp_path):
 def test_check_boot_alive_raises_and_records_node(tmp_path):
     cfg, _ = _cfg(tmp_path)
     reg = _reg(cfg)
-    reg.pbs_job_status = AsyncMock(return_value=_status("H", HELD, "(COMPUTE_NODE_g03:ncpus=48:ngpus=4:mem=1000gb)"))
+    reg.pbs_job_status = AsyncMock(return_value=_status("H", HELD, "(node03:ncpus=48:ngpus=4:mem=1000gb)"))
     with pytest.raises(RuntimeError, match="failed to start"):
         _run(reg._check_boot_alive("m", "64133.PBS_SERVER"))
-    assert "COMPUTE_NODE_g03" in reg._bad_nodes
+    assert "node03" in reg._bad_nodes
     # unknown jobid or a live job: no exception
     reg.pbs_job_status = AsyncMock(return_value=_status("R"))
     _run(reg._check_boot_alive("m", "64133.PBS_SERVER"))
@@ -87,14 +87,14 @@ def test_ensure_ready_fails_fast_when_the_job_is_held(tmp_path):
     reg.claim_submit_marker = AsyncMock(return_value={"gateway_id": "me"})
     reg.release_submit_marker = AsyncMock()
     reg._submit = AsyncMock(return_value="64133.PBS_SERVER")
-    reg.pbs_job_status = AsyncMock(return_value=_status("H", HELD, "(COMPUTE_NODE_g03:ncpus=48)"))
+    reg.pbs_job_status = AsyncMock(return_value=_status("H", HELD, "(node03:ncpus=48)"))
     with patch.object(W.asyncio, "sleep", AsyncMock()):
         with pytest.raises(RuntimeError, match="64133"):
             _run(reg.ensure_ready(spec, None))
     reg.pbs_job_status.assert_called()                 # checked the job it submitted
     assert reg.find_ready.call_count < 20              # failed at the first 30 s check, not after 600 s
     reg.release_submit_marker.assert_called()          # marker released on a real failure
-    assert "COMPUTE_NODE_g03" in reg._bad_nodes
+    assert "node03" in reg._bad_nodes
 
 
 def test_ensure_ready_iter_yields_failed_when_the_job_is_held(tmp_path):
@@ -148,22 +148,22 @@ def _pbsnodes(**nodes):
 
 def test_pick_pinned_host_avoids_bad_nodes_and_needs_capacity(tmp_path):
     cfg, spec = _cfg(tmp_path, gpus=4, ncpus=48)
-    js = _pbsnodes(**{"COMPUTE_NODE_g03": ("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED"), "COMPUTE_NODE_g05": ("free", 4, 52, "SCHEDULER_QUEUE_DEDICATED"),
-                      "COMPUTE_NODE_g06": ("free", 2, 76, "SCHEDULER_QUEUE_DEDICATED"), "COMPUTE_NODE_g07": ("down", 8, 100, "SCHEDULER_QUEUE_DEDICATED"),
-                      "COMPUTE_NODE_g09": ("free", 8, 100, "SCHEDULER_QUEUE")})
+    js = _pbsnodes(**{"node03": ("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED"), "node05": ("free", 4, 52, "SCHEDULER_QUEUE_DEDICATED"),
+                      "node06": ("free", 2, 76, "SCHEDULER_QUEUE_DEDICATED"), "node07": ("down", 8, 100, "SCHEDULER_QUEUE_DEDICATED"),
+                      "node09": ("free", 8, 100, "SCHEDULER_QUEUE")})
     reg = _reg(cfg, (0, js, ""))
     assert _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED")) is None      # no bad node: never pin
-    reg._bad_nodes["COMPUTE_NODE_g03"] = W.time.monotonic()
-    assert _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED")) == "COMPUTE_NODE_g05"   # g03 bad, g07 down, g06 too small, g09 wrong queue
-    reg._bad_nodes["COMPUTE_NODE_g05"] = W.time.monotonic()
+    reg._bad_nodes["node03"] = W.time.monotonic()
+    assert _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED")) == "node05"   # node03 bad, node07 down, node06 too small, node09 wrong queue
+    reg._bad_nodes["node05"] = W.time.monotonic()
     assert _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED")) is None      # nothing suitable: unpinned submit
-    reg._bad_nodes["COMPUTE_NODE_g03"] = W.time.monotonic() - 7200      # expired entry is dropped
+    reg._bad_nodes["node03"] = W.time.monotonic() - 7200      # expired entry is dropped
     _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED"))
-    assert "COMPUTE_NODE_g03" not in reg._bad_nodes
+    assert "node03" not in reg._bad_nodes
 
 
 def test_pick_pinned_host_never_pins_multi_node_jobs(tmp_path):
     cfg, spec = _cfg(tmp_path, nodes=2)
-    reg = _reg(cfg, (0, _pbsnodes(**{"COMPUTE_NODE_g05": ("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")}), ""))
-    reg._bad_nodes["COMPUTE_NODE_g03"] = W.time.monotonic()
+    reg = _reg(cfg, (0, _pbsnodes(**{"node05": ("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")}), ""))
+    reg._bad_nodes["node03"] = W.time.monotonic()
     assert _run(reg._pick_pinned_host(spec, "SCHEDULER_QUEUE_DEDICATED")) is None

@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# llmgw-install-public-cert — replace the GATEWAY_HOST gateway's public certificate (2026-10-12).
+#   (staged copy on GATEWAY_HOST: ~/.config/llm-gateway/cert-renewal/install-public-cert.sh)
+#
+#   llmgw-install-public-cert --cert NEW.crt --key NEW.key [--chain BUNDLE.crt] [--apply]
+#
+# Run as CLUSTER_USER on GATEWAY_HOST. Default is a DRY RUN: every check below, nothing changed.
+# With --apply, only after every check passed: archive the old pair, install the new one
+# (atomic per file, same modes), hand over from the approved release, and verify the
+# gateway serves the new certificate locally AND on the public name.
+#
+# Checks: the leaf matches the hostname; the key is unencrypted and matches the leaf; the
+# leaf is already valid, expires later than the installed one and not within 30 days; the
+# full chain verifies against the system trust store for a TLS server; a trial
+# openssl s_server with the new pair completes a verified handshake. When NEW.crt holds
+# only the leaf and no --chain is given, the installed file's intermediates are reused if
+# the leaf's issuer is the installed chain's first intermediate (said so in the output).
+#
+# Env: LLM_GATEWAY_CONFIG, LLMGW_REPO, CERT_HOST (<gateway-host>), CAFILE (system
+# default), PUBLIC_CONNECT (CERT_HOST:port), LOCAL_CONNECT (127.0.0.1:port).
+set -euo pipefail
+
+CONFIG=${LLM_GATEWAY_CONFIG:-$HOME/.config/llm-gateway/config.toml}
+REPO=${LLMGW_REPO:-$HOME/CHECKOUT_ROOT/llm-gateway}
+HOST=${CERT_HOST:-<gateway-host>}
+NEW_CRT= NEW_KEY= CHAIN= APPLY=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --cert) NEW_CRT=$2; shift ;;
+        --key) NEW_KEY=$2; shift ;;
+        --chain) CHAIN=$2; shift ;;
+        --apply) APPLY=1 ;;
+        *) echo "usage: $0 --cert NEW.crt --key NEW.key [--chain BUNDLE.crt] [--apply]" >&2; exit 2 ;;
+    esac
+    shift
+done
+[ -s "$NEW_CRT" ] && [ -s "$NEW_KEY" ] || { echo "usage: $0 --cert NEW.crt --key NEW.key [--chain BUNDLE.crt] [--apply]" >&2; exit 2; }
+
+fail() { echo "FAILED: $*" >&2; exit 1; }
+ok()   { echo "  ok    $*"; }
+
+read -r CERT KEY PORT < <(python3 - "$CONFIG" <<'PY'
+import os, sys, tomllib
+d = tomllib.load(open(sys.argv[1], "rb"))
+t, g = d.get("tls") or {}, d.get("gateway") or {}
+print(os.path.expanduser(t.get("cert_file", "")), os.path.expanduser(t.get("key_file", "")), int(g.get("bind_port", 8443)))
+PY
+)
+[ -s "$CERT" ] && [ -s "$KEY" ] || fail "no [tls] cert_file/key_file in $CONFIG"
+PUBLIC=${PUBLIC_CONNECT:-$HOST:$PORT}
+LOCAL=${LOCAL_CONNECT:-127.0.0.1:$PORT}
+CAOPT=(); [ -n "${CAFILE:-}" ] && CAOPT=(-CAfile "$CAFILE")
+
+TMP=$(mktemp -d); chmod 700 "$TMP"; SRV=
+cleanup() { [ -n "$SRV" ] && kill "$SRV" 2>/dev/null; rm -rf "$TMP"; }
+trap cleanup EXIT
+
+splitpem() {   # split a PEM bundle into $TMP/$2-N.pem, print the count
+    awk -v pre="$TMP/$2-" '/-----BEGIN CERTIFICATE-----/{n++; f=pre n ".pem"} f{print > f} /-----END CERTIFICATE-----/{f=""} END{print n+0}' "$1"
+}
+subj()   { openssl x509 -noout -subject -nameopt RFC2253 -in "$1" | cut -d= -f2-; }
+issuer() { openssl x509 -noout -issuer -nameopt RFC2253 -in "$1" | cut -d= -f2-; }
+fpr()    { openssl x509 -noout -fingerprint -sha256 -in "$1" | cut -d= -f2; }
+epoch()  { date -d "$(openssl x509 -noout "-$2" -in "$1" | cut -d= -f2)" +%s; }
+pubk()   { openssl x509 -noout -pubkey -in "$1" | sha256sum | cut -c1-32; }
+served() { echo | timeout 8 openssl s_client -connect "$1" -servername "$HOST" "${@:2}" 2>/dev/null \
+               | openssl x509 -noout -fingerprint -sha256 2>/dev/null | cut -d= -f2 || true; }
+
+echo "candidate: $NEW_CRT (+ key $NEW_KEY${CHAIN:+, chain $CHAIN}) for $HOST"
+echo "installed: $CERT (port $PORT)"
+
+# 1. assemble the full chain: leaf first, then intermediates
+n=$(splitpem "$NEW_CRT" new)
+[ "$n" -ge 1 ] || fail "$NEW_CRT holds no PEM certificate"
+LEAF=$TMP/new-1.pem
+: > "$TMP/rest.pem"
+for i in $(seq 2 "$n"); do cat "$TMP/new-$i.pem" >> "$TMP/rest.pem"; done
+if [ -n "$CHAIN" ]; then
+    m=$(splitpem "$CHAIN" chain)
+    for i in $(seq 1 "$m"); do
+        f=$(fpr "$TMP/chain-$i.pem")
+        [ "$f" = "$(fpr "$LEAF")" ] || grep -q "$f" <(for c in "$TMP"/new-*.pem; do fpr "$c"; done) \
+            || cat "$TMP/chain-$i.pem" >> "$TMP/rest.pem"
+    done
+elif [ "$n" = 1 ]; then
+    c=$(splitpem "$CERT" cur)
+    [ "$c" -ge 2 ] && [ "$(issuer "$LEAF")" = "$(subj "$TMP/cur-2.pem")" ] \
+        || fail "$NEW_CRT holds only the leaf, and the installed intermediates are not its issuer: pass --chain with the CA bundle"
+    for i in $(seq 2 "$c"); do cat "$TMP/cur-$i.pem" >> "$TMP/rest.pem"; done
+    echo "  note  leaf only: reusing the installed file's $((c - 1)) intermediate(s) (issuer matches)"
+fi
+cat "$LEAF" "$TMP/rest.pem" > "$TMP/full.pem"
+ok "chain assembled: $(grep -c 'BEGIN CERTIFICATE' "$TMP/full.pem") certificate(s), leaf $(subj "$LEAF")"
+
+# 2. checks -- nothing is touched before all of them pass
+openssl x509 -noout -checkhost "$HOST" -in "$LEAF" | grep -q "does match" || fail "leaf does not cover $HOST"
+ok "leaf covers $HOST"
+openssl pkey -in "$NEW_KEY" -passin pass: -noout 2>/dev/null || fail "key is encrypted or unreadable (the gateway needs an unencrypted key)"
+[ "$(pubk "$LEAF")" = "$(openssl pkey -in "$NEW_KEY" -pubout | sha256sum | cut -c1-32)" ] || fail "key does not match the leaf"
+ok "key unencrypted and matches the leaf"
+NOW=$(date +%s)
+[ "$(epoch "$LEAF" startdate)" -le "$NOW" ] || fail "leaf is not valid yet (notBefore $(openssl x509 -noout -startdate -in "$LEAF" | cut -d= -f2))"
+NEW_END=$(epoch "$LEAF" enddate); CUR_END=$(epoch "$CERT" enddate)
+[ "$NEW_END" -gt "$CUR_END" ] || fail "leaf does not expire later than the installed certificate"
+openssl x509 -noout -checkend $((30 * 86400)) -in "$LEAF" >/dev/null || fail "leaf expires within 30 days"
+ok "valid now, until $(openssl x509 -noout -enddate -in "$LEAF" | cut -d= -f2) ($(( (NEW_END - NOW) / 86400 )) days; installed: $(( (CUR_END - NOW) / 86400 )))"
+UNTR=(); [ -s "$TMP/rest.pem" ] && UNTR=(-untrusted "$TMP/rest.pem")
+openssl verify "${CAOPT[@]}" "${UNTR[@]}" -purpose sslserver -verify_hostname "$HOST" "$LEAF" >/dev/null 2>"$TMP/verify.err" \
+    || fail "chain does not verify: $(tr '\n' ' ' < "$TMP/verify.err")"
+ok "chain verifies against the trust store for $HOST"
+TPORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+openssl s_server -quiet -www -accept "127.0.0.1:$TPORT" -cert "$LEAF" -key "$NEW_KEY" \
+    ${UNTR:+-cert_chain "$TMP/rest.pem"} </dev/null >/dev/null 2>&1 & SRV=$!; disown "$SRV"
+sleep 0.8
+echo | timeout 8 openssl s_client -connect "127.0.0.1:$TPORT" -servername "$HOST" -verify_return_error \
+    -verify_hostname "$HOST" "${CAOPT[@]}" >"$TMP/trial.out" 2>&1 || fail "trial TLS handshake with the new pair failed: $(grep -m1 -i 'error\|verify' "$TMP/trial.out")"
+kill "$SRV" 2>/dev/null; SRV=
+ok "trial s_server handshake verified (what clients will see)"
+
+if [ "$APPLY" != 1 ]; then
+    echo "DRY RUN passed: nothing changed. Re-run with --apply to install and hand over."
+    exit 0
+fi
+
+# 3. hand-over only from the approved release (same guard as llmgw-renew-tls)
+TAG=$(git -C "$REPO" tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n1)
+[ -n "$TAG" ] && git -C "$REPO" merge-base --is-ancestor "$TAG" HEAD || fail "$REPO does not contain its latest release tag"
+FP=$(python3 - "$REPO" "$TAG" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1] + "/gateway")
+from llm_gateway.fingerprint import Fingerprinter, from_git
+d, w = Fingerprinter(sys.argv[1]).compute()[0], from_git(sys.argv[1], sys.argv[2])[0]
+print("same" if d and d == w else f"differ disk={d} tag={w}")
+PY
+) || fail "runtime fingerprint could not be computed in $REPO: nothing installed"
+[ "$FP" = same ] || fail "runtime files in $REPO do not match $TAG ($FP): nothing installed"
+ok "hand-over from release $TAG (runtime fingerprint matches)"
+
+# 4. archive, install, hand over, verify
+TS=$(date +%Y%m%d-%H%M%S)
+ARCH="$(dirname "$CERT")/archive"; mkdir -p "$ARCH"
+cp -p "$CERT" "$ARCH/$(basename "$CERT").$TS"
+cp -p "$KEY"  "$ARCH/$(basename "$KEY").$TS"
+ROLLBACK="cp -p '$ARCH/$(basename "$CERT").$TS' '$CERT' && cp -p '$ARCH/$(basename "$KEY").$TS' '$KEY' && '$REPO/scripts/ops/llm-gateway-ctl' handover"
+echo "  ok    old pair archived as $ARCH/*.$TS"
+echo "        rollback: $ROLLBACK"
+CMODE=$(stat -c %a "$CERT")
+install -m "$CMODE" "$TMP/full.pem" "$CERT.new" && mv "$CERT.new" "$CERT"
+install -m 600 "$NEW_KEY" "$KEY.new" && mv "$KEY.new" "$KEY"
+ok "installed (cert mode $CMODE, key 600)"
+"$REPO/scripts/ops/llm-gateway-ctl" handover || fail "hand-over failed; the new pair is installed but not served. Rollback: $ROLLBACK"
+WANT=$(fpr "$LEAF")
+for _ in $(seq 1 15); do
+    [ "$(served "$LOCAL")" = "$WANT" ] && break
+    sleep 2
+done
+[ "$(served "$LOCAL")" = "$WANT" ] || fail "$LOCAL does not serve the new certificate after the hand-over. Rollback: $ROLLBACK"
+ok "served on $LOCAL"
+[ "$(served "$PUBLIC" -verify_return_error -verify_hostname "$HOST" "${CAOPT[@]}")" = "$WANT" ] \
+    || fail "$PUBLIC does not serve the new certificate with a verified chain. Rollback: $ROLLBACK"
+ok "served and verified on $PUBLIC"
+echo "DONE: $HOST now serves the certificate valid until $(openssl x509 -noout -enddate -in "$LEAF" | cut -d= -f2)"

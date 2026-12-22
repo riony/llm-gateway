@@ -16,6 +16,8 @@
 #          (2) delete on the target the files git removed between before and after
 #              within those paths (a fresh deploy passes before=after: no deletions)
 SYNC_PATHS="pbs models scripts"
+# v0.4.0: HEAD_SYNC_RSYNC_EXTRA (unset = unchanged) adds rsync options; the read-only tree
+# for identity groups passes --chmod=Dgo-w,Fgo-w (its accounts share our POSIX group).
 
 head_sync() {
     local repo="$1" before="$2" after="$3" target="$4" dry="${5:-}"
@@ -25,9 +27,9 @@ head_sync() {
     git -C "$repo" ls-tree -r --name-only "$after" -- $SYNC_PATHS > "$list" || { rm -f "$list"; return 1; }
     case "$target" in *:*) rsh="ssh -o BatchMode=yes -o ConnectTimeout=15 -o ControlPath=none" ;; esac
     if [ -n "$rsh" ]; then
-        rsync -a --files-from="$list" -e "$rsh" --timeout=60 $rflag "$repo/" "$target/" || { rm -f "$list"; return 1; }
+        rsync -a ${HEAD_SYNC_RSYNC_EXTRA:-} --files-from="$list" -e "$rsh" --timeout=60 $rflag "$repo/" "$target/" || { rm -f "$list"; return 1; }
     else
-        rsync -a --files-from="$list" $rflag "$repo/" "$target/" || { rm -f "$list"; return 1; }
+        rsync -a ${HEAD_SYNC_RSYNC_EXTRA:-} --files-from="$list" $rflag "$repo/" "$target/" || { rm -f "$list"; return 1; }
     fi
     rm -f "$list"
     if [ "$before" != "$after" ] && git -C "$repo" cat-file -e "$before^{commit}" 2>/dev/null; then

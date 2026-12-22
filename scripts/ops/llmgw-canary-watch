@@ -2,12 +2,18 @@
 # llmgw-canary-watch — guard a canary worker with llmgw-canary-probe; GATEWAY_HOST cron.
 #   usage: llmgw-canary-watch <canary-jobid> [--dry-run]
 # Runs the probe ON THE HEAD against the canary job. Two consecutive exit-2
-# results (a garbled-output signature) → qdel the canary: the gateway's reaper
-# drops it and traffic falls back to the remaining replica. Exit 3 (canary
+# results (a garbled-output signature) → stop the canary THROUGH THE GATEWAY
+# (DELETE /v1/workers/<jid>), so traffic falls back to the remaining replica.
+# CONTAINMENT (2026-10-24, the internal failover-containment notes): this script never runs
+# qdel itself. The gateway's stop runs the same active-role and writable-Postgres
+# check as every gateway cancel and answers 503 control_authority_unavailable when
+# it may not cancel; that is logged and retried on the next run. The bearer token
+# (a superadmin token, file mode 0600) is read from LLMGW_CANARY_TOKEN_FILE and
+# handed to curl on stdin, never on a command line. Exit 3 (canary
 # gone, booting, unreachable) is logged only. Once rolled back the watch stops
 # acting (marker file). Own SSH connection (ControlPath=none): never reuse the
 # gateway's ControlMaster.
-# SOLE-WORKER REFUSAL (2026-09-14): before any qdel the watch asks the probe for
+# SOLE-WORKER REFUSAL (2026-09-14): before any stop the watch asks the probe for
 # the number of OTHER ready workers serving the same model; with none (or the
 # model unknown) it logs REFUSED and does nothing. A guard left on a promoted
 # worker — then the only one — must never take the model down: 64591 came one
@@ -16,6 +22,8 @@ set -u
 JID=${1:?usage: llmgw-canary-watch <canary-jobid> [--dry-run]}
 DRY=${2:-}
 HEAD=${LLMGW_HEAD:-CLUSTER_USER@HEAD_NODE_IP}
+GW=${LLMGW_GATEWAY_URL:-https://127.0.0.1:8443}
+TOKEN_FILE=${LLMGW_CANARY_TOKEN_FILE:-$HOME/.config/llm-gateway/canary_token}
 PROBE=${LLMGW_CANARY_PROBE:-/home/CLUSTER_USER/llm-gateway/staging/canary/llmgw-canary-probe}
 COUNT_PROBE=${LLMGW_CANARY_COUNT_PROBE:-/home/CLUSTER_USER/llm-gateway/staging/canary/llmgw-canary-probe}
 STATE_DIR=$HOME/.local/state/llmgw-canary; LOG=$HOME/.local/log/llmgw-canary.log
@@ -46,11 +54,43 @@ except Exception:
        if [ "$OTHERS" -lt 1 ]; then
          echo "$(date -Is) jid=$JID REFUSED: $n consecutive garbled probes but no other ready worker for model '${MODEL:-unknown}'; not killing the only one" >> "$LOG"
        elif [ "$DRY" = "--dry-run" ]; then
-         echo "$(date -Is) jid=$JID DRY-RUN: would qdel after $n garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
+         echo "$(date -Is) jid=$JID DRY-RUN: would stop through the gateway after $n garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
+       elif ! tok=$(python3 - "$TOKEN_FILE" <<'PY_TOKEN'
+import os
+import re
+import stat
+import sys
+
+# Open once, without following symlinks or blocking on a substituted FIFO. Check
+# the descriptor we actually read, not a pathname checked before a second open.
+try:
+    fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe token file")
+        token = stream.read(4097).strip()
+        if len(token) > 4096 or not re.fullmatch(rb"lgw_[A-Za-z0-9_-]+", token):
+            raise ValueError("invalid token")
+    sys.stdout.write(token.decode("ascii"))
+except (OSError, ValueError):
+    sys.exit(1)
+PY_TOKEN
+       ); then
+         unset tok
+         echo "$(date -Is) jid=$JID REFUSED: no safe gateway token; require an owned regular non-symlink file with mode 0600 and a valid token; not stopping" >> "$LOG"
        else
-         $SSH "$HEAD" "bash -lc 'qdel $JID'" >> "$LOG" 2>&1
-         echo "$(date -Is) jid=$JID ROLLBACK: qdel after $n consecutive garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
-         touch "$ROLLED"
+         code=$(printf 'header = "Authorization: Bearer %s"\n' "$tok" \
+                | curl -sk -K - -X DELETE --max-time 360 -o "$STATE_DIR/$JID.stop.json" -w '%{http_code}' \
+                       "$GW/v1/workers/$JID" 2>>"$LOG")
+         unset tok
+         case "$code" in
+           200) echo "$(date -Is) jid=$JID ROLLBACK: stopped through the gateway after $n consecutive garbled probes ($OTHERS other ready worker(s) for $MODEL)" >> "$LOG"
+                touch "$ROLLED" ;;
+           503) echo "$(date -Is) jid=$JID REFUSED by the gateway (HTTP 503: job control unavailable); retrying next run" >> "$LOG" ;;
+           *)   echo "$(date -Is) jid=$JID stop through the gateway FAILED (HTTP ${code:-none}); see $STATE_DIR/$JID.stop.json" >> "$LOG" ;;
+         esac
        fi
      fi ;;
   *) : ;;

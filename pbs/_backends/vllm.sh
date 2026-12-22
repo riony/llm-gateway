@@ -1,5 +1,5 @@
 # Shellcheck shell=bash
-# vllm.sh — Shared multi-node vLLM bootstrap for the the HPC centre PBS workers.
+# vllm.sh — Shared multi-node vLLM bootstrap for the SITE PBS workers.
 #
 # Sourced (not executed) by smoke_vllm.pbs and worker.pbs. Provides:
 #
@@ -7,16 +7,17 @@
 #   vllm_start_ray_cluster    — ray head on this node + ray workers on others
 #   vllm_wait_ray_cluster     — poll `ray status` until expected GPU count
 #   vllm_launch_server        — apptainer exec ... vllm.entrypoints...
-#   vllm_wait_server_ready    — curl /v1/models until 200 OK
+#   vllm_wait_server_ready    — curl /v1/models until 200 OK (keyed: see v0.5.4 below)
+#   vllm_listener_is_ours     — v0.5.4: the port is held by this job's server
 #   vllm_cleanup              — kill server + ray stop on every node
 #
 # Caller must set (env): VLLM_SIF, WEIGHTS_DIR, SERVED_NAME, TP, PP, MAX_LEN,
 # PORT. Optional: GPU_MEM_UTIL (0.92), RAY_PORT (6379), READY_TIMEOUT_S (1200).
 #
-# Critical multi-node correctness (per the HPC centre pbs/common/hpc_env.sh — sourced):
+# Critical multi-node correctness (per SITE pbs/common/hpc_env.sh — sourced):
 #   - APPTAINER_BINDS includes --bind /dev/infiniband:/dev/infiniband — required
 #     or NCCL silently regresses to TCP over the management NIC.
-#   - IB_HCA="mlx5_0..5,8,9" — the explicit list of CONNECTED HCAs on the the GPU cluster
+#   - IB_HCA="mlx5_0..5,8,9" — the explicit list of CONNECTED HCAs on the cluster1
 #     compute nodes. Defaulting to "mlx5" picks unconnected interfaces.
 #   - MPI_IFACE="bond0.103" — the bootstrap NIC. NCCL_SOCKET_IFNAME and
 #     GLOO_SOCKET_IFNAME MUST point at this; defaulting to "ib0" or "bond0.*"
@@ -152,7 +153,7 @@ vllm_setup_env() {
 #    install path) is READ-ONLY → JIT writes fail → kernel cubin lookup
 #    aborts with "cubin.empty() || isPathValid(path_)" at first inference.
 # Cache root preference mirrors sglang.sh (2026-07-04): scratch first
-# (23 TB), legacy projects_vol second, node-local /tmp last.
+# (23 TB), legacy SHARED_STORAGE second, node-local /tmp last.
 _vllm_pick_cache_root() {
     local cand free_kb
     for cand in "/MODEL_STORE/.cache/llm-gateway" \
@@ -169,6 +170,31 @@ _vllm_pick_cache_root() {
 USER_CACHE_ROOT="$(_vllm_pick_cache_root)"
 mkdir -p "${USER_CACHE_ROOT}/flashinfer" "${USER_CACHE_ROOT}/triton" \
          "${USER_CACHE_ROOT}/torch" "${USER_CACHE_ROOT}/home" 2>/dev/null || true
+
+# v0.5.4: this file's own directory (the key helpers and the vLLM auth middleware live here).
+_LLMGW_BACKEND_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# v0.5.4: a keyed vLLM server starts vLLM's own __main__ through this shim. vLLM's built-in
+# key covers only /v1-style paths, so the shim puts llmgw_vllm_auth (its directory bound
+# read-only at /opt/llmgw-vllm-auth) on the path of this process and of every API-server
+# process it spawns, refuses to start without the key, and appends --middleware to the argv
+# in memory. The key itself stays in the environment (LLMGW_WORKER_KEY: /proc/<pid>/environ
+# is private to the account) because each API-server process reads it there; it is never on
+# a command line.
+_LLMGW_VLLM_SHIM='import os, runpy, sys
+d = "/opt/llmgw-vllm-auth"
+sys.path.insert(0, d)
+os.environ["PYTHONPATH"] = os.pathsep.join([d] + [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p])
+import llmgw_vllm_auth
+llmgw_vllm_auth.WorkerKeyMiddleware(None)
+sys.argv = ["vllm.entrypoints.openai.api_server"] + sys.argv[1:] + ["--middleware", "llmgw_vllm_auth.WorkerKeyMiddleware"]
+runpy.run_module("vllm.entrypoints.openai.api_server", run_name="__main__", alter_sys=True)'
+
+# v0.5.4: is the listening socket on ${PORT} held by THIS job's server (VLLM_PID's tree)?
+# The same check as a keyed SGLang job (llmgw_listener.py). Exit 0 = ours.
+vllm_listener_is_ours() {
+    python3 "${_LLMGW_BACKEND_HERE}/llmgw_listener.py" "${PORT}" "${VLLM_PID}"
+}
 
 _vllm_apptainer_cmd() {
     # /SHARED_STORAGE holds the weights; shared storage mounts are bind-passed too.
@@ -361,8 +387,66 @@ vllm_launch_server() {
     # — forcing it to cutlass was rejected by `select_fp8_moe_backend` with
     # "CUTLASS FP8 MoE backend is disabled for this configuration"; auto
     # picks a working backend (likely flashinfer or triton internally).
+    # V4.1-spec configs assembled from scalar env (sglang_env pairs arrive
+    # comma/quote-free — toml_section_get cannot pass inline JSON through
+    # custom_args, hit twice on 2026-10-20). Format: k=v;k=v;... booleans
+    # unquoted, everything else JSON-quoted.
+    # vLLM enforces --served-model-name; the gateway forwards the alias as the
+    # model field (verbatim body). Colons in VLLM_SERVED_ALIASES survive the
+    # sglang_env pair-splitting and the APPTAINERENV_ eval-export; convert here.
+    local served_aliases=""
+    if [ -n "${VLLM_SERVED_ALIASES:-}" ]; then
+        served_aliases="$(echo "${VLLM_SERVED_ALIASES}" | tr ':' ' ')"
+        _vllm_log "served aliases: ${served_aliases}"
+    fi
+    local engram_flag=""
+    if [ -n "${VLLM_ENGRAM_OPTS:-}" ]; then
+        local ej="" p
+        for p in $(echo "${VLLM_ENGRAM_OPTS}" | tr ';' ' '); do
+            case "${p}" in
+                *=true|*=false|*=[0-9]*) ej="${ej},\"${p%%=*}\":${p##*=}" ;;
+                *=*) ej="${ej},\"${p%%=*}\":\"${p##*=}\"" ;;
+            esac
+        done
+        engram_flag="--engram-config {${ej#,}}"
+        _vllm_log "engram-config: ${engram_flag#* }"
+    fi
+    local spec_flag=""
+    if [ -n "${VLLM_SPEC_OPTS:-}" ]; then
+        local sj="" p
+        for p in $(echo "${VLLM_SPEC_OPTS}" | tr ';' ' '); do
+            case "${p}" in
+                *=true|*=false|*=[0-9]*) sj="${sj},\"${p%%=*}\":${p##*=}" ;;
+                *=*) sj="${sj},\"${p%%=*}\":\"${p##*=}\"" ;;
+            esac
+        done
+        spec_flag="--speculative-config {${sj#,}}"
+        _vllm_log "speculative-config: ${spec_flag#* }"
+    fi
+    # 2026-10-20 (tuning axis 1): pin the CUDA-graph capture list. The engine
+    # default captures up to bs=512 (14.4 GiB/GPU on V4.1-Flash); the GB300
+    # recipe list caps at 128 (6.2 GiB) and the freed budget lands in KV
+    # (3.69M -> 13.49M tokens at util 0.92). No-op when the env is empty.
+    local compile_flag=""
+    if [ -n "${VLLM_CAPTURE_SIZES:-}" ]; then
+        local cs="" n
+        for n in $(echo "${VLLM_CAPTURE_SIZES}" | tr ',' ' '); do
+            cs="${cs},${n}"
+        done
+        compile_flag="--compilation-config {\"cudagraph_capture_sizes\":[${cs#,}]}"
+        _vllm_log "compilation-config: ${compile_flag#* }"
+    fi
     local linear_flag="--linear-backend ${LINEAR_BACKEND:-cutlass}"
-    _vllm_log "linear-backend: ${LINEAR_BACKEND:-cutlass}  (moe-backend left at auto)"
+    # 2026-10-20: none|auto skips the flag (V4.1 MXFP8 resolves Marlin on auto;
+    # legacy models keep the cutlass default — v0.23-era cubin workaround).
+    case "${LINEAR_BACKEND:-cutlass}" in
+        none|auto) linear_flag="" ;;
+    esac
+    if [ -n "${linear_flag}" ]; then
+        _vllm_log "linear-backend: ${LINEAR_BACKEND:-cutlass}  (moe-backend left at auto)"
+    else
+        _vllm_log "linear-backend: skipped (${LINEAR_BACKEND}) — engine auto-selects"
+    fi
     local moe_flag=""
     if [ -n "${MOE_BACKEND:-}" ]; then
         moe_flag="--moe-backend ${MOE_BACKEND}"
@@ -443,6 +527,14 @@ vllm_launch_server() {
     if [ -n "${MAX_NUM_SEQS:-}" ]; then
         perf_flags="${perf_flags} --max-num-seqs ${MAX_NUM_SEQS}"
     fi
+    # B2.2 (docs/B2_PRIORITY.md section 3): request priority, set only by the gateway's enforce
+    # mode (priority.launch_env -> LLMGW_PRIORITY_SCHEDULING=1, which worker.pbs also registers
+    # as priority_scheduling). vLLM runs LOWER values first, so the gateway sends negated
+    # levels; it never preempts on arrival. Unset = the launch is unchanged.
+    if [ "${LLMGW_PRIORITY_SCHEDULING:-}" = "1" ]; then
+        perf_flags="${perf_flags} --scheduling-policy priority"
+        _vllm_log "priority scheduling: ON (--scheduling-policy priority; lower values first)"
+    fi
 
     # LMCache CPU KV offload (Phase 4-bis 1M-context experiment). When
     # ENABLE_KV_OFFLOAD=true, register the LMCacheConnectorV1 and tell it
@@ -468,33 +560,66 @@ vllm_launch_server() {
             _vllm_log "diffusion model_type=${MODEL_TYPE} — relying on vLLM-Omni auto-detect (no --omni)" ;;
     esac
 
-    # shellcheck disable=SC2086
-    ${apptainer_run} --env VLLM_HOST_IP="${VLLM_HOST_IP}" \
-        ${kv_offload_env} \
-        "${VLLM_SIF}" \
-        python3 -m vllm.entrypoints.openai.api_server \
-            --model "${WEIGHTS_DIR}" \
-            --served-model-name "${SERVED_NAME}" \
-            --tensor-parallel-size "${TP}" \
-            --pipeline-parallel-size "${PP}" \
-            --max-model-len "${MAX_LEN}" \
-            --gpu-memory-utilization "${GPU_MEM_UTIL}" \
-            --trust-remote-code \
-            --distributed-executor-backend "${exec_backend}" \
+    # v0.5.4: with a per-job worker key (B2a groups), start vLLM through _LLMGW_VLLM_SHIM,
+    # which puts llmgw_vllm_auth in front of every route. Unset = unchanged launch.
+    local entry=(python3 -m vllm.entrypoints.openai.api_server)
+    local keyed_binds=()
+    local keyed=0
+    if [ -n "${APPTAINERENV_LLMGW_WORKER_KEY:-}" ]; then
+        local auth_dir="${_LLMGW_BACKEND_HERE}/vllm_auth"
+        # spliced into a --bind spec: no ':' or ',' and no shell metacharacters
+        [[ "${auth_dir}" =~ ^[A-Za-z0-9_./@-]+$ ]] && [ -r "${auth_dir}/llmgw_vllm_auth.py" ] \
+            || { _vllm_die "worker key: unusable middleware directory ${auth_dir}"; return 1; }
+        entry=(python3 -c "${_LLMGW_VLLM_SHIM}")
+        keyed_binds=(--bind "${auth_dir}:/opt/llmgw-vllm-auth:ro")
+        keyed=1
+        _vllm_log "worker key: ON (every route needs this job's key except GET /health and /metrics; log redacted)"
+    fi
+    # v0.5.4: the argv is built once, with exactly the word splitting the launch always had,
+    # then started one of two ways. Unkeyed: output straight to the log, as before. Keyed:
+    # through the redaction filter (_vllm_redact_sink). $! is the server either way.
+    # shellcheck disable=SC2086,SC2206
+    local cmd=(${apptainer_run} --env VLLM_HOST_IP="${VLLM_HOST_IP}"
+        ${kv_offload_env}
+        "${keyed_binds[@]}"
+        "${VLLM_SIF}"
+        "${entry[@]}"
+            --model "${WEIGHTS_DIR}"
+            --served-model-name ${SERVED_NAME} ${served_aliases}
+            --tensor-parallel-size "${TP}"
+            --pipeline-parallel-size "${PP}"
+            --max-model-len "${MAX_LEN}"
+            --gpu-memory-utilization "${GPU_MEM_UTIL}"
+            --trust-remote-code
+            --distributed-executor-backend "${exec_backend}"
             ${eager_flag} \
             ${linear_flag} \
             ${moe_flag} \
-            ${tool_flags} \
-            ${kv_flag} \
-            ${perf_flags} \
-            "${defaults_args[@]}" \
-            "${kv_offload_args[@]}" \
-            ${omni_flag} \
-            --host 0.0.0.0 \
-            --port "${PORT}" \
-        > "${VLLM_LOG}" 2>&1 &
+            ${engram_flag} \
+            ${spec_flag} \
+            ${compile_flag} \
+            ${tool_flags}
+            ${kv_flag}
+            ${perf_flags}
+            "${defaults_args[@]}"
+            "${kv_offload_args[@]}"
+            ${omni_flag}
+            ${CUSTOM_ARGS:-}
+            --host 0.0.0.0
+            --port "${PORT}")
+    if [ "${keyed}" = "1" ]; then
+        "${cmd[@]}" > >(_vllm_redact_sink) 2>&1 &
+    else
+        "${cmd[@]}" > "${VLLM_LOG}" 2>&1 &
+    fi
     VLLM_PID=$!
     _vllm_log "vLLM PID: ${VLLM_PID}"
+}
+
+# v0.5.4: a keyed server's output passes through llmgw_redact.py before it reaches the log
+# (the key reaches the filter through the environment, never its argv), as for SGLang.
+_vllm_redact_sink() {
+    exec python3 -u "${_LLMGW_BACKEND_HERE}/llmgw_redact.py" APPTAINERENV_LLMGW_WORKER_KEY > "${VLLM_LOG}"
 }
 
 # ============================ vllm_wait_server_ready =========================
@@ -508,7 +633,21 @@ vllm_wait_server_ready() {
             tail -80 "${VLLM_LOG}" 2>/dev/null | sed 's|^|[vllm-fail] |' || true
             return 1
         fi
-        if curl -fsS --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
+        if [ -n "${LLMGW_WORKER_HDR_FILE:-}" ]; then
+            # v0.5.4: ready only when the server on this port enforces THIS job's key on every
+            # route: 401 without it on /v1/models AND on /version (vLLM's own key covers only
+            # /v1-style paths, so a 200 or 404 there means llmgw_vllm_auth is not in front),
+            # the port is held by this job's server, and 200 with the key.
+            local anon anon_other
+            anon=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" 2>/dev/null || true)
+            anon_other=$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${HEAD_IP}:${PORT}/version" 2>/dev/null || true)
+            if [ "${anon}" = "401" ] && [ "${anon_other}" = "401" ] && vllm_listener_is_ours && \
+               curl -fsS --max-time 3 -H @"${LLMGW_WORKER_HDR_FILE}" "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
+                local elapsed=$(( $(date +%s) - started_at ))
+                _vllm_log "vLLM ready after ${elapsed}s (worker key enforced on every route)"
+                return 0
+            fi
+        elif curl -fsS --max-time 3 "http://${HEAD_IP}:${PORT}/v1/models" >/dev/null 2>&1; then
             local elapsed=$(( $(date +%s) - started_at ))
             _vllm_log "vLLM ready after ${elapsed}s"
             return 0

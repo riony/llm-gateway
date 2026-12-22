@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily TLS expiry check / renewal for the standby gateway (v0.3.66)
+
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target

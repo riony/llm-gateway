@@ -83,7 +83,7 @@ workers with one-click early stop. The same operations exist as a CLI
 master; TLS with a self-signed multi-SAN cert plus IP allowlisting for campus
 exposure; idle backstops on both sides.
 
-**Crash / restart recovery.** All worker state lives in the shared shared storage
+**Crash / restart recovery.** All worker state lives in the shared
 registry, so a restarted gateway re-discovers every running PBS job on its
 first request — no in-memory state to lose. Port forwards are rebuilt on
 demand; in-flight submit markers TTL-expire; both gateway units run with
@@ -111,7 +111,7 @@ the gateway also exposes Anthropic's `/v1/messages` surface natively.
 | Piece | Path |
 |---|---|
 | Gateway (FastAPI package) | `gateway/llm_gateway/` |
-| Model definitions | `models/*.toml` (weights on `/MODEL_STORE/llm-models/`) |
+| Model definitions | `models/*.toml` (weights on `/SCRATCH_STORE/llm-models/`) |
 | Group/tenant definitions | `groups/*.toml` |
 | PBS job scripts + backend launchers | `pbs/`, `pbs/_backends/{sglang,vllm}.sh` |
 | Submit / deploy / staging scripts | `scripts/` |

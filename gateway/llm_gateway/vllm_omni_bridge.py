@@ -98,18 +98,33 @@ def _extract_image_url(d: dict):
     return None
 
 
+# What an omitted parameter means for a native video model. The route, the
+# bridge and /v1/models capability metadata all read this one table (v0.3.57).
+NATIVE_VIDEO_DEFAULTS = {"width": 832, "height": 480, "num_frames": 33}
+
+
+def native_video_params(width=None, height=None, num_frames=None) -> dict:
+    """The effective width/height/num_frames for a native video request."""
+    d = NATIVE_VIDEO_DEFAULTS
+    return {"width": d["width"] if width is None else width,
+            "height": d["height"] if height is None else height,
+            "num_frames": d["num_frames"] if num_frames is None else num_frames}
+
+
 async def vllm_omni_submit_video(
     client: httpx.AsyncClient,
     base_url: str,
     prompt: str,
     model: str,
-    width: int = 832,
-    height: int = 480,
-    num_frames: int = 33,
+    width: int | None = None,
+    height: int | None = None,
+    num_frames: int | None = None,
     steps: int | None = None,
     fps: int | None = None,
 ) -> str:
     """POST /v1/videos (multipart form). Returns the async job id."""
+    eff = native_video_params(width, height, num_frames)
+    width, height, num_frames = eff["width"], eff["height"], eff["num_frames"]
     data = {
         "prompt": prompt,
         "width": str(width),
@@ -158,6 +173,8 @@ async def vllm_omni_poll_video(
     raw = cr.content
     b64 = base64.b64encode(raw).decode("ascii")
     log.info("vllm-omni: video %s complete (%d bytes)", video_id, len(raw))
+    from .comfyui_bridge import sniff_media_type          # v0.3.56: type from the bytes
+    mt = sniff_media_type(cr.content, "video.mp4")
     if response_format == "b64_json":
-        return {"created": int(time.time()), "data": [{"b64_json": b64}]}
-    return {"created": int(time.time()), "data": [{"url": f"data:video/mp4;base64,{b64}"}]}
+        return {"created": int(time.time()), "media_type": mt, "data": [{"b64_json": b64, "media_type": mt}]}
+    return {"created": int(time.time()), "media_type": mt, "data": [{"url": f"data:{mt};base64,{b64}", "media_type": mt}]}

@@ -281,30 +281,37 @@ def _build_hidream_i1_workflow(prompt: str, size: str, n: int = 1,
     }
 
 
-def _image_workflow_for(model: str, prompt: str, size: str, n: int) -> dict:
-    """Select and build the image workflow for a served model name.
+def _image_builder_for(model: str):
+    """The builder a served image model dispatches to. Shared by dispatch and by the
+    capability metadata (capabilities.py), so the advertised contract and the
+    executed graph cannot drift apart.
 
     Order matters: more specific matches first (qwen 2.1 before qwen,
     hidream-o1 before hidream, z-image before the flux fallbacks)."""
     model_lower = model.lower()
     if "qwen" in model_lower and ("2.1" in model_lower or "2_1" in model_lower):
-        return _build_qwen_image21_workflow(prompt, size, n)
+        return _build_qwen_image21_workflow
     if "qwen" in model_lower:
-        return _build_qwen_image_workflow(prompt, size, n)
+        return _build_qwen_image_workflow
     if "hidream" in model_lower and ("o1" in model_lower or "-o-1" in model_lower):
-        return _build_hidream_o1_workflow(prompt, size, n)
+        return _build_hidream_o1_workflow
     if "hidream" in model_lower:
-        return _build_hidream_i1_workflow(prompt, size, n)
+        return _build_hidream_i1_workflow
     if "z-image" in model_lower or "z_image" in model_lower or "zimage" in model_lower:
-        return _build_zimage_workflow(prompt, size, n)
+        return _build_zimage_workflow
     if "flux2" in model_lower or "flux-2" in model_lower or "flux.2" in model_lower:
-        return _build_flux2_workflow(prompt, size, n)
+        return _build_flux2_workflow
     if "sdxl" in model_lower or "stable-diffusion" in model_lower:
-        return _build_sdxl_workflow(prompt, size, n)
+        return _build_sdxl_workflow
     if "flux" in model_lower:
-        return _build_flux_workflow(prompt, size, n)
+        return _build_flux_workflow
     # Default to SDXL workflow (most broadly compatible)
-    return _build_sdxl_workflow(prompt, size, n)
+    return _build_sdxl_workflow
+
+
+def _image_workflow_for(model: str, prompt: str, size: str, n: int) -> dict:
+    """Select and build the image workflow for a served model name."""
+    return _image_builder_for(model)(prompt, size, n)
 
 
 async def comfyui_generate(
@@ -405,9 +412,17 @@ async def comfyui_generate(
 
 # ============================ Video Generation ============================
 
+# The distilled LTX-2.3 LoRA runs a FIXED 8-step sigma schedule (9 sigmas). It is not
+# a tunable step count: v0.3.55 accepted `steps` and silently ignored it (review
+# 2026-09-24). The schedule is now a named constant, advertised as fixed in the
+# capability metadata and reported as the effective value on every request.
+LTX23_SIGMAS = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
+LTX23_STEPS = len(LTX23_SIGMAS.split(",")) - 1
+assert LTX23_STEPS == 8
+
+
 def _build_ltx23_t2v_workflow(prompt: str, width: int = 768, height: int = 512,
-                              num_frames: int = 97, steps: int = 8,
-                              seed: int = None) -> dict:
+                              num_frames: int = 97, seed: int = None) -> dict:
     """LTX-2.3 (22B) audio+video text-to-video. Dev-fp8 checkpoint +
     distilled-1.1 LoRA (0.5), gemma-3-12B encoder via LTXAVTextEncoderLoader,
     AV latent concat, ManualSigmas distilled schedule, SamplerCustomAdvanced.
@@ -428,7 +443,7 @@ def _build_ltx23_t2v_workflow(prompt: str, width: int = 768, height: int = 512,
         "10": {"class_type": "LTXVConcatAVLatent", "inputs": {"video_latent": ["7", 0], "audio_latent": ["9", 0]}},
         "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}},
         "12": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "euler"}},
-        "13": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"}},
+        "13": {"class_type": "ManualSigmas", "inputs": {"sigmas": LTX23_SIGMAS}},
         "14": {"class_type": "CFGGuider", "inputs": {"model": ["2", 0], "positive": ["6", 0], "negative": ["6", 1], "cfg": 1.0}},
         "15": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["14", 0], "sampler": ["12", 0], "sigmas": ["13", 0], "latent_image": ["10", 0]}},
         "16": {"class_type": "LTXVSeparateAVLatent", "inputs": {"av_latent": ["15", 0]}},
@@ -634,46 +649,108 @@ def _build_wan22_i2v_workflow(
     }
 
 
+class UnsupportedOperation(ValueError):
+    """A request asks for an operation the model's workflow does not implement.
+    Raised before any upload, job submission or worker boot."""
+
+
+def video_family(model: str) -> str:
+    m = model.lower()
+    if "ltx-2.3" in m or "ltx2.3" in m or "ltx_2_3" in m or "ltx23" in m:
+        return "ltx23"
+    if "wan" in m:
+        return "wan"
+    return "ltx"
+
+
+# What each ComfyUI video family implements. Output types are what the family's
+# save node writes (SaveVideo format=auto -> MP4; SaveAnimatedWEBP -> animated WebP).
+VIDEO_FAMILIES = {
+    "ltx23": {"operations": ["text-to-video"],
+              "output": {"media_type": "video/mp4", "container": "mp4", "audio": True},
+              "defaults": {"width": 768, "height": 512, "num_frames": 97},
+              "steps": {"fixed": LTX23_STEPS, "note": "distilled 8-step sigma schedule; not adjustable"},
+              "fps": 25},
+    "wan": {"operations": ["text-to-video", "image-to-video"],
+            "output": {"media_type": "image/webp", "container": "webp", "animated": True, "audio": False},
+            # 97 frames: what an omitted num_frames has always submitted (v0.3.57
+            # corrected the advertised 121, which no request without the field got)
+            "defaults": {"width": 1280, "height": 704, "num_frames": 97},
+            "steps": {"default": 30, "adjustable": True}, "fps": 24},
+    "ltx": {"operations": ["text-to-video", "image-to-video"],
+            "output": {"media_type": "image/webp", "container": "webp", "animated": True, "audio": False},
+            "defaults": {"width": 768, "height": 512, "num_frames": 97},
+            "steps": {"default": 30, "adjustable": True}, "fps": None},
+}
+
+
+def plan_video(model: str, width=None, height=None, num_frames=None, steps=None,
+               has_image: bool = False) -> dict:
+    """Validate a video request and return the EFFECTIVE parameters the workflow
+    will run with, plus notes for anything the request asked for but will not get.
+    Pure: no I/O. Raises UnsupportedOperation for an operation the family lacks."""
+    fam = video_family(model)
+    info = VIDEO_FAMILIES[fam]
+    op = "image-to-video" if has_image else "text-to-video"
+    if op not in info["operations"]:
+        raise UnsupportedOperation(
+            f"model '{model}' does not support {op}; supported: {', '.join(info['operations'])}")
+    notes = []
+    # Omitted parameters take the family's advertised defaults: /v1/models
+    # (capabilities.py) reads this same table, so the two cannot drift (v0.3.57).
+    d = info["defaults"]
+    w = width if width is not None else d["width"]
+    h = height if height is not None else d["height"]
+    if fam == "wan" and (w, h) == (768, 512):
+        w, h = d["width"], d["height"]           # historical remap of an explicit 768x512, kept
+        notes.append(f"wan: the requested 768x512 is remapped to {w}x{h}")
+    frames = num_frames if num_frames is not None else d["num_frames"]
+    if "fixed" in info["steps"]:
+        eff_steps = info["steps"]["fixed"]
+        if steps is not None and steps != eff_steps:
+            notes.append(f"steps is fixed at {eff_steps} for {model} ({info['steps']['note']}); "
+                         f"the requested {steps} was not applied")
+    else:
+        eff_steps = steps if steps is not None else info["steps"]["default"]
+    return {"family": fam, "operation": op, "width": w, "height": h, "num_frames": frames,
+            "steps": eff_steps, "output": info["output"], "notes": notes}
+
+
 async def comfyui_submit_video(
     client: httpx.AsyncClient,
     base_url: str,
     prompt: str,
     model: str,
-    width: int = 768,
-    height: int = 512,
-    num_frames: int = 97,
-    steps: int = 30,
-    image_b64: str = None,
+    width: int | None = None,
+    height: int | None = None,
+    num_frames: int | None = None,
+    steps: int | None = None,
+    image_b64: str | None = None,
 ) -> str:
     """Submit a video generation job to ComfyUI. Returns prompt_id for polling.
 
-    If image_b64 is provided, uses image-to-video (I2V) workflow; otherwise
-    uses text-to-video (T2V).
+    The request is planned FIRST (plan_video): an operation the model does not
+    implement raises UnsupportedOperation before the image is uploaded or any
+    job is submitted. (v0.3.55 sent LTX-2.3 image-to-video to the old LTX-2B
+    graph.)
     """
-    is_wan = "wan" in model.lower()
-    is_ltx23 = "ltx-2.3" in model.lower() or "ltx2.3" in model.lower() or "ltx_2_3" in model.lower() or "ltx23" in model.lower()
+    plan = plan_video(model, width, height, num_frames, steps, has_image=bool(image_b64))
+    fam, w, h, frames, st = plan["family"], plan["width"], plan["height"], plan["num_frames"], plan["steps"]
 
-    if image_b64:
-        # Upload image to ComfyUI, then build I2V workflow
+    if plan["operation"] == "image-to-video":
         image_bytes = base64.b64decode(image_b64)
         image_filename = await _upload_image_to_comfyui(client, base_url, image_bytes)
         log.info("comfyui: uploaded I2V start image as %s", image_filename)
-
-        if is_wan:
-            if (width, height) == (768, 512):
-                width, height = 1280, 704
-            workflow = _build_wan22_i2v_workflow(prompt, image_filename, width, height, num_frames, steps)
+        if fam == "wan":
+            workflow = _build_wan22_i2v_workflow(prompt, image_filename, w, h, frames, st)
         else:
-            workflow = _build_ltx_i2v_workflow(prompt, image_filename, width, height, num_frames, steps)
+            workflow = _build_ltx_i2v_workflow(prompt, image_filename, w, h, frames, st)
+    elif fam == "ltx23":
+        workflow = _build_ltx23_t2v_workflow(prompt, w, h, frames)
+    elif fam == "wan":
+        workflow = _build_wan22_t2v_workflow(prompt, w, h, frames, st)
     else:
-        if is_ltx23:
-            workflow = _build_ltx23_t2v_workflow(prompt, width, height, num_frames, steps)
-        elif is_wan:
-            if (width, height) == (768, 512):
-                width, height = 1280, 704
-            workflow = _build_wan22_t2v_workflow(prompt, width, height, num_frames, steps)
-        else:
-            workflow = _build_ltx_video_workflow(prompt, width, height, num_frames, steps)
+        workflow = _build_ltx_video_workflow(prompt, w, h, frames, st)
 
     resp = await client.post(
         f"{base_url}/prompt",
@@ -717,6 +794,25 @@ async def comfyui_poll_video(
     raise TimeoutError(f"ComfyUI video job {prompt_id} not complete within {max_wait:.0f}s")
 
 
+def sniff_media_type(data: bytes, filename: str = "") -> str:
+    """Media type from magic bytes; the filename extension only as a fallback.
+    The bytes decide: a job's output node and extension have been wrong before
+    (v0.3.55's MP4 came back under "images" with no type)."""
+    if len(data) >= 12 and data[4:8] == b"ftyp":
+        return "video/quicktime" if data[8:10] == b"qt" else "video/mp4"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if data[:4] == b"\x1aE\xdf\xa3":
+        return "video/webm"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    ext = (filename.rsplit(".", 1)[-1].lower() if "." in filename else "")
+    return {"mp4": "video/mp4", "webp": "image/webp", "gif": "image/gif", "webm": "video/webm",
+            "png": "image/png", "mov": "video/quicktime"}.get(ext, "application/octet-stream")
+
+
 async def _check_video_once(
     client: httpx.AsyncClient,
     base_url: str,
@@ -724,7 +820,10 @@ async def _check_video_once(
     response_format: str,
 ) -> "dict | None":
     """One history check. Returns an OpenAI-style response when the job has
-    produced output, None if it's not ready yet, raises RuntimeError on error."""
+    produced output, None if it's not ready yet, raises RuntimeError on error.
+    Every item carries `media_type` (sniffed from the bytes) and the response a
+    top-level `media_type` when all items agree, so a client never has to guess
+    the container."""
     hist_resp = await client.get(f"{base_url}/history/{prompt_id}", timeout=10.0)
     if hist_resp.status_code != 200:
         return None
@@ -739,41 +838,32 @@ async def _check_video_once(
 
     outputs = prompt_data.get("outputs", {})
     for node_id, node_output in outputs.items():
-        # Combined video output (gifs or mp4s)
-        videos = node_output.get("gifs", []) + node_output.get("videos", [])
-        if videos:
+        # Video files (gifs/videos) first, then anything a save node reported under
+        # "images" (animated WebP, and SaveVideo's MP4 on ComfyUI 0.37).
+        for key in ("videos", "images"):
+            entries = node_output.get(key, []) + (node_output.get("gifs", []) if key == "videos" else [])
             results = []
-            for v_info in videos:
-                params = {"filename": v_info["filename"],
-                          "subfolder": v_info.get("subfolder", ""),
-                          "type": v_info.get("type", "output")}
-                v_resp = await client.get(f"{base_url}/view", params=params, timeout=60.0)
-                v_resp.raise_for_status()
-                b64 = base64.b64encode(v_resp.content).decode("ascii")
-                fmt = v_info.get("format", "video/mp4")
+            for info in entries:
+                params = {"filename": info["filename"],
+                          "subfolder": info.get("subfolder", ""),
+                          "type": info.get("type", "output")}
+                resp = await client.get(f"{base_url}/view", params=params, timeout=60.0)
+                resp.raise_for_status()
+                mt = sniff_media_type(resp.content, info.get("filename", ""))
+                b64 = base64.b64encode(resp.content).decode("ascii")
+                item = {"media_type": mt}
                 if response_format == "b64_json":
-                    results.append({"b64_json": b64})
+                    item["b64_json"] = b64
                 else:
-                    results.append({"url": f"data:{fmt};base64,{b64}"})
+                    item["url"] = f"data:{mt};base64,{b64}"
+                results.append(item)
             if results:
-                log.info("comfyui: video prompt_id=%s completed", prompt_id)
-                return {"created": int(time.time()), "data": results}
-
-        # Frame-sequence / animated-webp output lands under "images"
-        images = node_output.get("images", [])
-        if images:
-            results = []
-            for img_info in images:
-                params = {"filename": img_info["filename"],
-                          "subfolder": img_info.get("subfolder", ""),
-                          "type": img_info.get("type", "output")}
-                img_resp = await client.get(f"{base_url}/view", params=params, timeout=30.0)
-                img_resp.raise_for_status()
-                b64 = base64.b64encode(img_resp.content).decode("ascii")
-                results.append({"b64_json": b64})
-            if results:
-                log.info("comfyui: video prompt_id=%s completed (image frames)", prompt_id)
-                return {"created": int(time.time()), "data": results}
+                types = {r["media_type"] for r in results}
+                log.info("comfyui: video prompt_id=%s completed (%s)", prompt_id, ",".join(sorted(types)))
+                out = {"created": int(time.time()), "data": results}
+                if len(types) == 1:
+                    out["media_type"] = types.pop()
+                return out
 
     return None
 

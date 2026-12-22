@@ -60,7 +60,7 @@ def test_dry_run_changes_nothing(tmp_path):
 
 def test_rename_into_retired_deletes_the_old_path(tmp_path):
     """v0.3.31: git reports an identical-content move as a rename, not a delete;
-    the deploy on 2026-09-12 left kimi-k3.toml in place on GATEWAY_HOST because of it."""
+    the deploy on 2026-09-12 left kimi-k3.toml in place on gateway-a because of it."""
     repo, before, after = _repo(tmp_path)
     (repo / "models/_retired").mkdir()
     _git(repo, "mv", "models/a.toml", "models/_retired/a.toml"); _git(repo, "commit", "-qm", "retire")

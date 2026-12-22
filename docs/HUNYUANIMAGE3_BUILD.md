@@ -23,7 +23,7 @@ How to serve **HunyuanImage-3.0** (80B autoregressive MoE image model) through t
 | Variant | **Base** (or **Distilled** for speed). Skip Instruct (needs 8 GPUs). |
 | GPUs | **4× H200, single node** (`nodes=1`, `gpus_per_node=4`, `tensor_parallel_size=4`). |
 | Idle timeout | **10–15 min** (it's holding 4 H200s). |
-| shared storage | ~168 GB free under `/MODEL_STORE/llm-models/`. |
+| shared storage | ~168 GB free under `/SCRATCH_STORE/llm-models/`. |
 
 ---
 
@@ -44,11 +44,11 @@ set -u
 source /etc/profile.d/modules.sh 2>/dev/null || true
 module load cuda/13.1 apptainer/1.4.1 squashfuse/0.5.2 2>/dev/null || true
 HF=$(cat <gateway-checkout>/secrets/hf_token | tr -d '[:space:]')
-DEST=/MODEL_STORE/llm-models/hunyuanimage-3
+DEST=/SCRATCH_STORE/llm-models/hunyuanimage-3
 mkdir -p "$DEST"
 # huggingface_hub snapshot (resumable). Use an existing container that has it,
 # or `pip install --user huggingface_hub` on the compute node.
-apptainer exec --nv --bind /MODEL_STORE:/MODEL_STORE \
+apptainer exec --nv --bind /SCRATCH_STORE:/SCRATCH_STORE \
   /SHARED_STORAGE/applications/containers/vllm.sif bash -c "
 export HF_TOKEN='$HF'
 python3 -c \"from huggingface_hub import snapshot_download; \
@@ -108,13 +108,13 @@ hunyuan_setup_env() {
     HUNYUAN_SIF="${CONTAINER:-$CONTAINER_HOME}"
     NNODES=1; export NNODES
     HEAD_NODE="$(hostname)"; HEAD_IP="$(hostname -I | awk '{print $1}')"; export HEAD_IP
-    USER_CACHE_ROOT="/MODEL_STORE/.cache/llm-gateway"
+    USER_CACHE_ROOT="/SCRATCH_STORE/.cache/llm-gateway"
 }
 
 hunyuan_launch_server() {
     _log "launching HunyuanImage-3.0 vLLM server (TP=${TP}) on :${PORT}"
     apptainer exec --nv \
-        --bind /MODEL_STORE:/MODEL_STORE --bind /SHARED_STORAGE:/SHARED_STORAGE \
+        --bind /SCRATCH_STORE:/SCRATCH_STORE --bind /SHARED_STORAGE:/SHARED_STORAGE \
         --env HF_HOME="${USER_CACHE_ROOT}/huggingface" \
         --env VLLM_PORT="${PORT}" \
         --env TENSOR_PARALLEL_SIZE="${TP}" \
@@ -156,7 +156,7 @@ Add `hunyuanimage` to the backend allowlist in `pbs/worker.pbs` (the `_validate 
 name           = "hunyuanimage-3"
 display_name   = "HunyuanImage-3.0 (80B MoE, image)"
 model_type     = "image_gen_native"     # NOT plain image_gen — see Phase 5
-weights_dir    = "/MODEL_STORE/llm-models/hunyuanimage-3"
+weights_dir    = "/SCRATCH_STORE/llm-models/hunyuanimage-3"
 
 [backend]
 name           = "hunyuanimage"
@@ -227,7 +227,7 @@ httpx.post("https://localhost:8443/v1/images/generations",
     json={"model": "hunyuanimage-3", "prompt": "an astronaut on a horse, photoreal", "size": "1024x1024"},
     verify=False, timeout=600)   # long timeout: cold boot + 50-step AR generation
 ```
-Verify the returned bytes are a valid image. Then add `hunyuan` to an internal client's image keyword filter (`scripts/generation_studio.py`, `image_models()` + `check_gateway()`), restart `an internal client`, and confirm it renders in the UI.
+Verify the returned bytes are a valid image. Then add `hunyuan` to an internal client's image keyword filter, restart `an internal client`, and confirm it renders in the UI.
 
 ---
 

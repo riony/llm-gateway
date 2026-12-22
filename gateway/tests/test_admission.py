@@ -3,14 +3,14 @@ node) or DUPLICATE (max_workers_per_model) is refused in enforce mode and only l
 warn mode; a submitted job still queued after boot_start_deadline_seconds is qdel'd and the
 boot fails. Real PBS output shapes (qstat -Bf, qstat -f -F json, pbsnodes -a -F json) are
 replayed; no cluster, no Postgres."""
-import asyncio, json
+import asyncio, json, time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 import pytest
 from llm_gateway import workers as W
 from llm_gateway.workers import WorkerRegistry, WorkerInfo
 
-QSTAT_BF = """Server the GPU cluster
+QSTAT_BF = """Server cluster1
     server_state = Active
     max_run_res.ngpus = [p:PBS_PROJECT_COURSE_B=4]
     max_run_res.ngpus = [p:PBS_PROJECT_OTHER=16]
@@ -58,7 +58,15 @@ def _reg(tmp_path, mode="enforce", bf=QSTAT_BF, jobs="{}", nodes="{}", cache=Non
         if "qdel" in cmd: return (0, "", "")
         return (0, "{}", "")
     reg = WorkerRegistry(cfg=cfg, ssh=SimpleNamespace(exec_remote=AsyncMock(side_effect=exec_remote)))
-    reg.refresh = AsyncMock(return_value=cache or {})
+    async def _fresh_scrape(*a, **k):
+        # a mocked refresh is a SUCCESSFUL scrape: record it like the real one does, so the
+        # admission verdict sees a read made now (with registry_cache_seconds=0 a cache hit
+        # is fresh for ~1 ms only -- a timing flake on a slow runner, CI 2026-10-02)
+        reg._cache_at = time.monotonic()
+        reg._note_refresh(True, None, "shared storage")
+        return cache or {}
+    reg.refresh = AsyncMock(side_effect=_fresh_scrape)
+    reg._cache_at = time.monotonic()
     return reg
 
 
@@ -76,46 +84,47 @@ def test_parsers_replay_real_shapes():
     used = WorkerRegistry._gpus_in_use_by_project(_jobs(("PBS_PROJECT_COURSE_B", "R", 1), ("PBS_PROJECT_COURSE_B", "R", 2),
                                                         ("PBS_PROJECT_COURSE_B", "Q", 4), ("PBS_PROJECT", "R", 8)))
     assert used == {"PBS_PROJECT_COURSE_B": 3, "PBS_PROJECT": 8}          # queued jobs do not count
-    free = WorkerRegistry._free_nodes(_nodes(g05=("free", 4, 52, "SCHEDULER_QUEUE_DEDICATED"), g06=("free", 8, 100, "SCHEDULER_QUEUE,SCHEDULER_QUEUE_DEDICATED"),
-                                             g07=("down", 8, 100, "SCHEDULER_QUEUE_DEDICATED"), g09=("free", 8, 100, "SCHEDULER_QUEUE")), "SCHEDULER_QUEUE_DEDICATED", 4, 48)
-    assert [n for n, _ in free] == ["g06", "g05"]                     # freest first; down and wrong-queue excluded
+    free = WorkerRegistry._free_nodes(_nodes(node05=("free", 4, 52, "SCHEDULER_QUEUE_DEDICATED"), node06=("free", 8, 100, "SCHEDULER_QUEUE,SCHEDULER_QUEUE_DEDICATED"),
+                                             node07=("down", 8, 100, "SCHEDULER_QUEUE_DEDICATED"), node09=("free", 8, 100, "SCHEDULER_QUEUE")), "SCHEDULER_QUEUE_DEDICATED", 4, 48)
+    assert [n for n, _ in free] == ["node06", "node05"]                     # freest first; down and wrong-queue excluded
 
 
 def test_capacity_project_cap(tmp_path):
     reg = _reg(tmp_path, jobs=_jobs(("PBS_PROJECT_COURSE_B", "R", 1), ("PBS_PROJECT_COURSE_B", "R", 1), ("PBS_PROJECT_COURSE_B", "R", 1)),
-               nodes=_nodes(g09=("free", 8, 100, "SCHEDULER_QUEUE")))
+               nodes=_nodes(node09=("free", 8, 100, "SCHEDULER_QUEUE")))
     cap = _run(reg.pbs_capacity(_spec(tmp_path, gpus=4), _group()))
     assert cap["ok"] is False and cap["reason"] == "project_cap" and "3/4" in cap["detail"]
 
 
 def test_capacity_no_node_and_ok(tmp_path):
-    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(g09=("free", 2, 100, "SCHEDULER_QUEUE"), g05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")))
+    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(node09=("free", 2, 100, "SCHEDULER_QUEUE"), node05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")))
     cap = _run(reg.pbs_capacity(_spec(tmp_path, gpus=4), _group()))
     assert cap["ok"] is False and cap["reason"] == "no_node"
-    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(g09=("free", 4, 60, "SCHEDULER_QUEUE")))
+    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(node09=("free", 4, 60, "SCHEDULER_QUEUE")))
     assert _run(reg.pbs_capacity(_spec(tmp_path, gpus=4), _group()))["ok"] is True
 
 
 def test_capacity_query_failure_never_refuses(tmp_path):
     reg = _reg(tmp_path, bf="", jobs="", nodes="")
     cap = _run(reg.pbs_capacity(_spec(tmp_path), _group()))
-    assert cap["ok"] is True and cap["reason"] == "query_failed"
+    # v0.3.59: unknown -- neither a refusal nor verified capacity (was ok=True)
+    assert cap["decision"] == "unknown" and cap["ok"] is None and cap["reason"] == "query_failed"
 
 
 def test_project_without_a_cap_only_checks_nodes(tmp_path):
-    reg = _reg(tmp_path, jobs=_jobs(("PBS_PROJECT", "R", 100)), nodes=_nodes(g09=("free", 8, 100, "SCHEDULER_QUEUE")))
+    reg = _reg(tmp_path, jobs=_jobs(("PBS_PROJECT", "R", 100)), nodes=_nodes(node09=("free", 8, 100, "SCHEDULER_QUEUE")))
     assert _run(reg.pbs_capacity(_spec(tmp_path, gpus=8, ncpus=96), _group(project="PBS_PROJECT")))["ok"] is True
 
 
 def test_enforce_refuses_and_counts(tmp_path):
-    reg = _reg(tmp_path, jobs=_jobs(("PBS_PROJECT_COURSE_B", "R", 4)), nodes=_nodes(g09=("free", 8, 100, "SCHEDULER_QUEUE")))
+    reg = _reg(tmp_path, jobs=_jobs(("PBS_PROJECT_COURSE_B", "R", 4)), nodes=_nodes(node09=("free", 8, 100, "SCHEDULER_QUEUE")))
     with pytest.raises(RuntimeError, match="would queue"):
         _run(reg._admission_check(_spec(tmp_path, gpus=4), _group()))
     assert reg.admission_stats["refusals"] == {"lab-a:qwen3-235b-a22b-fp8:project_cap": 1}
 
 
 def test_warn_mode_logs_only(tmp_path):
-    reg = _reg(tmp_path, mode="warn", jobs=_jobs(("PBS_PROJECT_COURSE_B", "R", 4)), nodes=_nodes(g09=("free", 8, 100, "SCHEDULER_QUEUE")))
+    reg = _reg(tmp_path, mode="warn", jobs=_jobs(("PBS_PROJECT_COURSE_B", "R", 4)), nodes=_nodes(node09=("free", 8, 100, "SCHEDULER_QUEUE")))
     _run(reg._admission_check(_spec(tmp_path, gpus=4), _group()))          # no exception
     assert reg.admission_stats["would_refuse"] == {"lab-a:qwen3-235b-a22b-fp8:project_cap": 1}
     assert reg.admission_stats["refusals"] == {}
@@ -131,7 +140,7 @@ def test_max_workers_per_model_ceiling(tmp_path):
     served = "glm-5.3"
     cache = {"64723.json": _live("64723", served, group="gateway-admin")}
     grp = _group(name="gateway-admin", project="PBS_PROJECT", queue="SCHEDULER_QUEUE_DEDICATED", limit=1)
-    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(g05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
+    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(node05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
     reg._accept_groups = lambda g: {"gateway-admin"}
     with pytest.raises(RuntimeError, match="1 live worker"):
         _run(reg._admission_check(_spec(tmp_path, gpus=8, ncpus=96, name=served), grp))
@@ -149,18 +158,23 @@ def test_duplicates_status_lists_overflow(tmp_path):
     reg = _reg(tmp_path, cache=cache)
     reg.cfg.groups = {"gateway-admin": SimpleNamespace(name="gateway-admin", models=(served,), max_workers_per_model=1)}
     reg._accept_groups = lambda g: {"gateway-admin"}
-    assert _run(reg.duplicates_status()) == [{"group": "gateway-admin", "model": served, "live": ["1", "2"], "allowed": 1}]
+    reg._cache = cache                        # v0.3.58: from the last snapshot, never a refresh
+    assert reg.duplicates_status() == [{"group": "gateway-admin", "model": served, "live": ["1", "2"], "allowed": 1}]
     reg.cfg.groups["gateway-admin"].max_workers_per_model = 2
-    assert _run(reg.duplicates_status()) == []
+    assert reg.duplicates_status() == []
+    reg.refresh.assert_not_awaited()
 
 
 def test_start_deadline_qdels_a_job_still_queued(tmp_path):
     reg = _reg(tmp_path, deadline=300)
-    reg.pbs_job_status = AsyncMock(return_value={"jobid": "64689.PBS_SERVER", "state": "Q", "exec_vnode": "",
-                                                 "comment": "Not Running: would exceed project PBS_PROJECT_COURSE_B's limit on resource ngpus", "run_count": 0})
+    queued = {"jobid": "64689.PBS_SERVER", "state": "Q", "exec_vnode": "",
+              "comment": "Not Running: would exceed project PBS_PROJECT_COURSE_B's limit on resource ngpus", "run_count": 0}
+    # v0.3.60: a cancellation counts only once PBS confirms the job left the queue
+    reg.pbs_job_status = AsyncMock(side_effect=[queued, dict(queued, state="F")])
     since = W.time.monotonic() - 301
-    with pytest.raises(RuntimeError, match="did not start within 300s"):
+    with pytest.raises(RuntimeError, match="did not start within 300s.*was cancelled"):
         _run(reg._check_boot_alive("qwen3-235b-a22b-fp8", "64689.PBS_SERVER", since))
+    reg.pbs_job_status = AsyncMock(return_value=queued)
     assert any("qdel 64689" in c.args[0][-1] for c in reg.ssh.exec_remote.call_args_list)
     assert reg.admission_stats["start_deadline_kills"] == 1
     # before the deadline, or with no known submit time, or when running: nothing happens
@@ -194,13 +208,13 @@ def test_replacement_submit_bypasses_the_ceiling_but_not_capacity(tmp_path):
     served = "glm-5.3"
     cache = {"64723.json": _live("64723", served, group="gateway-admin")}          # predecessor still ready
     grp = _group(name="gateway-admin", project="PBS_PROJECT", queue="SCHEDULER_QUEUE_DEDICATED", limit=1)
-    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(g05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
+    reg = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(node05=("free", 8, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
     reg._accept_groups = lambda g: {"gateway-admin"}
     spec = _spec(tmp_path, gpus=8, ncpus=96, name=served)
     with pytest.raises(RuntimeError, match="live worker"):
         _run(reg._admission_check(spec, grp))                         # a user request: refused
     _run(reg._admission_check(spec, grp, reason="replacement"))       # pre-walltime successor: allowed
-    reg2 = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(g05=("free", 4, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
+    reg2 = _reg(tmp_path, jobs=_jobs(), nodes=_nodes(node05=("free", 4, 100, "SCHEDULER_QUEUE_DEDICATED")), cache=cache)
     reg2._accept_groups = lambda g: {"gateway-admin"}
     with pytest.raises(RuntimeError, match="no free node"):
         _run(reg2._admission_check(spec, grp, reason="replacement"))  # but capacity still applies
@@ -218,4 +232,5 @@ def test_duplicates_gauge_ignores_booting_successor(tmp_path):
     reg = _reg(tmp_path, cache=cache)
     reg.cfg.groups = {"gateway-admin": SimpleNamespace(name="gateway-admin", models=(served,), max_workers_per_model=1)}
     reg._accept_groups = lambda g: {"gateway-admin"}
-    assert _run(reg.duplicates_status()) == []
+    reg._cache = cache
+    assert reg.duplicates_status() == []

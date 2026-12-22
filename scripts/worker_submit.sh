@@ -186,6 +186,41 @@ _chk pbs.queue              "${QUEUE}"      '^[A-Za-z0-9_-]+$'
 _chk pbs.nodes              "${NODES}"      '^[0-9]+$'
 _chk pbs.gpus_per_node      "${GPUS}"       '^[0-9]+$'
 _chk pbs.ncpus              "${NCPUS}"      '^[0-9]+$'
+# v0.3.60: the gateway marks the jobs it submits (see VENV_LIST below)
+[ -n "${LLMGW_SUBMITTED_BY:-}" ] && _chk env.LLMGW_SUBMITTED_BY "${LLMGW_SUBMITTED_BY}" '^[A-Za-z0-9._-]+$'
+# v0.4.0: per-group submit identity markers (set only by llmgw-submit-shell)
+[ -n "${LLMGW_GROUP:-}" ] && _chk env.LLMGW_GROUP "${LLMGW_GROUP}" '^[A-Za-z0-9_-]{1,64}$'
+[ -n "${LLMGW_CLAIM:-}" ] && _chk env.LLMGW_CLAIM "${LLMGW_CLAIM}" '^[A-Za-z0-9._-]{1,64}$'
+[ -n "${LLMGW_KEY_ID:-}" ] && _chk env.LLMGW_KEY_ID "${LLMGW_KEY_ID}" '^k[0-9a-f]{16}$'
+[ -n "${LLMGW_LOG_DIR:-}" ] && _chk env.LLMGW_LOG_DIR "${LLMGW_LOG_DIR}" '^/[A-Za-z0-9._/-]+$'
+[ -n "${LLMGW_WORKER_KEY_FILE:-}" ] && _chk env.LLMGW_WORKER_KEY_FILE "${LLMGW_WORKER_KEY_FILE}" '^/[A-Za-z0-9._/-]+$'
+[ -n "${LLMGW_WORKER_HDR_FILE:-}" ] && _chk env.LLMGW_WORKER_HDR_FILE "${LLMGW_WORKER_HDR_FILE}" '^/[A-Za-z0-9._/-]+$'
+# B2a (v0.5.1): the per-job worker key of a [worker_auth] group: the PATH of the worker-key
+# secret on this cluster and the fingerprint of the gateway's copy (never the secret).
+# Single-model submits only: a cohost job (worker_multi.pbs) is never keyed by this path.
+if [ -n "${LLMGW_WORKER_KEY_SECRET_FILE:-}" ] || [ -n "${LLMGW_WORKER_KEY_FP:-}" ]; then
+    [ "${MULTI}" = "0" ] || { echo "ERROR: a worker key is not supported for a multi-model (cohost) job" >&2; exit 1; }
+    _chk env.LLMGW_WORKER_KEY_SECRET_FILE "${LLMGW_WORKER_KEY_SECRET_FILE:-}" '^/[A-Za-z0-9._/-]+$'
+    _chk env.LLMGW_WORKER_KEY_FP "${LLMGW_WORKER_KEY_FP:-}" '^[0-9a-f]{16}$'
+fi
+# v0.3.64: request priority scheduling (set only by the gateway in [priority] enforce)
+if [ -n "${LLMGW_VERIFY_OP:-}" ]; then
+    _chk env.LLMGW_VERIFY_OP "${LLMGW_VERIFY_OP}" '^[0-9a-f]{32}$'
+    _chk env.LLMGW_VERIFY_MODEL_SHA256 "${LLMGW_VERIFY_MODEL_SHA256:-}" '^[0-9a-f]{64}$'
+    if [ -n "${LLMGW_VERIFY_DEADLINE_S:-}" ]; then
+        _chk env.LLMGW_VERIFY_DEADLINE_S "${LLMGW_VERIFY_DEADLINE_S}" '^[0-9]{1,6}$'
+        if [ "${LLMGW_VERIFY_DEADLINE_S}" -lt 60 ] || [ "${LLMGW_VERIFY_DEADLINE_S}" -gt 86400 ]; then
+            echo "ERROR: env.LLMGW_VERIFY_DEADLINE_S='${LLMGW_VERIFY_DEADLINE_S}' out of bounds (60..86400)" >&2
+            exit 1
+        fi
+    fi
+    [ "${#TOML_LIST[@]}" = "1" ] || { echo "verification refuses cohost jobs" >&2; exit 1; }
+fi
+if [ -n "${LLMGW_PRIORITY_SCHEDULING:-}" ]; then
+    _chk env.LLMGW_PRIORITY_SCHEDULING "${LLMGW_PRIORITY_SCHEDULING}" '^1$'
+    [ -n "${LLMGW_PRIORITY_PREEMPT_THRESHOLD:-}" ] && _chk env.LLMGW_PRIORITY_PREEMPT_THRESHOLD "${LLMGW_PRIORITY_PREEMPT_THRESHOLD}" '^[0-9]{1,6}$'
+    [ -n "${LLMGW_PRIORITY_DEFAULT:-}" ] && _chk env.LLMGW_PRIORITY_DEFAULT "${LLMGW_PRIORITY_DEFAULT}" '^-?[0-9]{1,6}$'
+fi
 _chk pbs.mem                "${MEM}"        '^[0-9]+[gmGM][bB]?$'
 # 4-digit hours (2026-08-13): SCHEDULER_QUEUE_DEDICATED's PBS ceiling is 1440:00:00 (60 days),
 # which the old {1,3} cap (max 999:59:59) rejected. PBS enforces the real
@@ -194,7 +229,9 @@ _chk pbs.walltime           "${WALLTIME}"   '^[0-9]{1,4}:[0-9]{2}:[0-9]{2}$'
 _chk gateway.idle_minutes   "${IDLE_DEFAULT}" '^[0-9]+$'
 
 mkdir -p "${REGISTRY_DIR}"
-LOG_DIR="${LLM_GATEWAY_HOME}/logs/pbs"
+# v0.4.0: an identity group's job (submitted by scripts/cluster/llmgw-submit-shell) keeps
+# its logs in that account's private state dir; the shared tree is read-only to it.
+LOG_DIR="${LLMGW_LOG_DIR:-${LLM_GATEWAY_HOME}/logs}/pbs"
 mkdir -p "${LOG_DIR}"
 
 # ----- GPU availability probe + split decision --------------------------------
@@ -203,7 +240,7 @@ mkdir -p "${LOG_DIR}"
 # and >=MEM are all unassigned; "half-free" when >=4 GPUs, >=NCPUS/2 cpus and
 # >=MEM/2 are unassigned. If no full-free node exists but >=2 half-free nodes
 # do, submit 2x4 instead (SGLang --nnodes 2, TP=8 over IB).
-GPU_AS_NODES="$(printf 'hpc-the GPU cluster-g%02d ' $(seq 6 24))"
+GPU_AS_NODES="$(printf 'node%02d ' $(seq 6 24))"
 
 probe_split_decision() {
     # prints "single" or "split" on stdout; diagnostics to stderr
@@ -272,7 +309,7 @@ SELECT="select=${NODES}:ncpus=${NCPUS}:ngpus=${GPUS}:mpiprocs=1:mem=${MEM}"
 # --hosts: pin the job to specific exec nodes (2026-08-05). PBS has no "run on
 # these hosts" flag, so the only way is to expand the select into one chunk per
 # host with an explicit host= resource, joined by '+'. Used to place kimi-k3 on
-# dedicated nodes (SCHEDULER_QUEUE_DEDICATED g04+g05) instead of letting the scheduler pick from
+# dedicated nodes (SCHEDULER_QUEUE_DEDICATED node04+node05) instead of letting the scheduler pick from
 # the shared SCHEDULER_QUEUE pool. The host count MUST equal pbs.nodes or the shapes
 # disagree and PBS silently runs a different topology than the model expects
 # (kimi is nnodes=2/TP=16 — a 1-chunk select would break tensor parallelism).
@@ -309,6 +346,33 @@ VENV_LIST+=",LLM_GATEWAY_HOME=${LLM_GATEWAY_HOME}"
 # qstat -f exposes Variable_List). Both optional; the worker skips if unset.
 [ -n "${LLMGW_REG_URL:-}" ] && VENV_LIST+=",LLMGW_REG_URL=${LLMGW_REG_URL}"
 [ -n "${LLMGW_REG_SECRET_FILE:-}" ] && VENV_LIST+=",LLMGW_REG_SECRET_FILE=${LLMGW_REG_SECRET_FILE}"
+# v0.3.60: set only by the gateway. Its queued-boot deadline sweep cancels ONLY
+# jobs carrying this marker, never a manual submission.
+[ -n "${LLMGW_SUBMITTED_BY:-}" ] && VENV_LIST+=",LLMGW_SUBMITTED_BY=${LLMGW_SUBMITTED_BY}"
+# v0.4.0: identity markers. The gateway confirms a registered worker against these (owner,
+# group, claim, key) before routing to it; the forced command checks LLMGW_GROUP before
+# any qdel/qstat. LLMGW_LOG_DIR moves the worker's own log out of the read-only tree.
+[ -n "${LLMGW_GROUP:-}" ] && VENV_LIST+=",LLMGW_GROUP=${LLMGW_GROUP}"
+[ -n "${LLMGW_CLAIM:-}" ] && VENV_LIST+=",LLMGW_CLAIM=${LLMGW_CLAIM}"
+[ -n "${LLMGW_KEY_ID:-}" ] && VENV_LIST+=",LLMGW_KEY_ID=${LLMGW_KEY_ID}"
+[ -n "${LLMGW_LOG_DIR:-}" ] && VENV_LIST+=",LLMGW_LOG_DIR=${LLMGW_LOG_DIR}"
+# the per-job worker key: PATHS to 0600 files in the account's state dir (qstat -f shows
+# the Variable_List to every user; the key itself never appears there or in argv)
+[ -n "${LLMGW_WORKER_KEY_FILE:-}" ] && VENV_LIST+=",LLMGW_WORKER_KEY_FILE=${LLMGW_WORKER_KEY_FILE}"
+[ -n "${LLMGW_WORKER_HDR_FILE:-}" ] && VENV_LIST+=",LLMGW_WORKER_HDR_FILE=${LLMGW_WORKER_HDR_FILE}"
+# B2a: the job derives its own key from this secret (validated above)
+[ -n "${LLMGW_WORKER_KEY_SECRET_FILE:-}" ] && VENV_LIST+=",LLMGW_WORKER_KEY_SECRET_FILE=${LLMGW_WORKER_KEY_SECRET_FILE}"
+[ -n "${LLMGW_WORKER_KEY_FP:-}" ] && VENV_LIST+=",LLMGW_WORKER_KEY_FP=${LLMGW_WORKER_KEY_FP}"
+if [ -n "${LLMGW_VERIFY_OP:-}" ]; then
+    VENV_LIST+=",LLMGW_VERIFY_OP=${LLMGW_VERIFY_OP},LLMGW_VERIFY_MODEL_SHA256=${LLMGW_VERIFY_MODEL_SHA256}"
+    [ -n "${LLMGW_VERIFY_DEADLINE_S:-}" ] && VENV_LIST+=",LLMGW_VERIFY_DEADLINE_S=${LLMGW_VERIFY_DEADLINE_S}"
+fi
+# v0.3.64: the gateway's per-user request priority needs the engine flag (sglang.sh).
+if [ "${LLMGW_PRIORITY_SCHEDULING:-}" = "1" ]; then
+    VENV_LIST+=",LLMGW_PRIORITY_SCHEDULING=1"
+    [ -n "${LLMGW_PRIORITY_PREEMPT_THRESHOLD:-}" ] && VENV_LIST+=",LLMGW_PRIORITY_PREEMPT_THRESHOLD=${LLMGW_PRIORITY_PREEMPT_THRESHOLD}"
+    [ -n "${LLMGW_PRIORITY_DEFAULT:-}" ] && VENV_LIST+=",LLMGW_PRIORITY_DEFAULT=${LLMGW_PRIORITY_DEFAULT}"
+fi
 VENV_LIST+=",IDLE_TIMEOUT_MINUTES=${IDLE_DEFAULT}"
 VENV_LIST+=",GPUS_PER_NODE=${GPUS}"
 # Final walltime (after any --walltime override) in seconds. The worker

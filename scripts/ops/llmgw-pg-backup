@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # llmgw-pg-backup — nightly base backup of the GATEWAY_HOST Postgres primary to
-# /SHARED_STORAGE on the the GPU cluster head (owner-only). A REPLICA IS NOT A BACKUP: it
+# /SHARED_STORAGE on the cluster1 head (owner-only). A REPLICA IS NOT A BACKUP: it
 # replicates deletes. This is the copy that survives a bad DELETE or a lost GATEWAY_HOST.
 # Keeps the newest $KEEP archives on the head. Cron: 03:30 daily (user crontab).
 set -euo pipefail

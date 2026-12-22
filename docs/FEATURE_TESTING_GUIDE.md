@@ -374,5 +374,4 @@ curl --cacert ~/.config/llm-gateway/tls.crt \
 | Comment preservation | ✅ Verified | Set+clear override, check TOML comments |
 | Flux.1-schnell | ❌ Blocked | Need HF repo access (request at huggingface.co) |
 | Override→worker wiring | ❌ Not implemented | Overrides return applied:false |
-| Gradio demo | ✅ Script ready | `python scripts/demo_image_gen.py` |
 | an internal agent integration | ⏳ Instructions above | Plugin or custom provider config |

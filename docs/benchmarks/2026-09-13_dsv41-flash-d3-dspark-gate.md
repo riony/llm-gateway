@@ -8,7 +8,7 @@ EP4, `dsv4` attention, `flashinfer_mxfp4` MoE, 512K context, chunk 4096,
 launched standalone on 127.0.0.1 (never `worker.pbs`, which registers under the
 production served name); one flash test job at a time.
 
-## D3 — control arm at production shape (job 64157, g20)
+## D3 — control arm at production shape (job 64157, node20)
 
 Shared 245,530-token prefix (tokenizer-calibrated; production prompts are ~244K
 with ~99% prefix-cache hits), unique short tail per request, 600-token completions,
@@ -41,7 +41,7 @@ DSpark verify steps carry ~10 tokens at c=2 and do not show it. (The earlier
 attribution of the cliff to block-4 speculation was measured under `static`
 before any control arm existed.)
 
-## Quality and integrity gate (job 64187, g04)
+## Quality and integrity gate (job 64187, node04)
 
 Candidate = the exact flag-set to deploy: the live 64153 launch plus
 `--speculative-algorithm DSPARK --speculative-dspark-block-size 4
@@ -62,7 +62,7 @@ barely exercises the verify rollback where that bug lives:** accept p50 was 5.00
 of 5 during those runs, with partial accepts in only 0–6% of decode log lines. A
 clean result there is weak evidence.
 
-## Rollback-stress gate (jobs 64209, 64214, g04)
+## Rollback-stress gate (jobs 64209, 64214, node04)
 
 The model reverses a list of random 5-digit numbers (temperature 0). Random digits
 defeat the draft — partial accepts in every decode log line, accept p50 3.8–4.6 —
@@ -86,7 +86,7 @@ reasoning and copies it out; the failing cases already have the gap in the
 reasoning, and lists 104 and 107 fail in both arms at the same positions (132 and
 338). **DSpark adds no errors.**
 
-## Block 3 — outside the #32038 envelope (job 64257, g04)
+## Block 3 — outside the #32038 envelope (job 64257, node04)
 
 Block N runs N+1 draft tokens (server_info: block 3 → 4, block 4 → 5), so block 3
 sits outside the bug envelope (draft tokens > 4). The checkpoint is trained with
@@ -149,8 +149,8 @@ tag (head sync) → swap the worker per `docs/runbooks/model-swap.md`.
 
 ## Caveats
 
-- D3 ran on g20 next to the live medium worker (shared CPU and memory bandwidth);
-  the gates ran alone on g04.
+- D3 ran on node20 next to the live medium worker (shared CPU and memory bandwidth);
+  the gates ran alone on node04.
 - Prompts are synthetic (a code-and-log prefix, reverse-copy lists) and the
   requests used `reasoning_effort: low`; the gateway injects `max` in production,
   so production accept length may differ.

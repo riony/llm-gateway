@@ -26,7 +26,7 @@ uses a **self-signed TLS certificate**. Users receive a bearer token
 
 | Tool | Category | Custom Base URL | Self-Signed TLS | Image Gen | Video Gen | Install | Setup Difficulty | Maintained |
 |------|----------|:-:|:-:|:-:|:-:|----------|:-:|:-:|
-| **[Open WebUI](#1-an internal client)** | Chat UI | ✅ | ✅ (CA bundle / env) | ✅ (DALL·E, A1111, ComfyUI) | ❌ | Docker / pip | Beginner | ✅ Very active |
+| **[Open WebUI](#1-open-webui)** | Chat UI | ✅ | ✅ (CA bundle / env) | ✅ (DALL·E, A1111, ComfyUI) | ❌ | Docker / pip | Beginner | ✅ Very active |
 | **[LibreChat](#2-librechat)** | Chat UI | ✅ | ⚠️ (Node env workaround) | ❌ | ❌ | Docker | Intermediate | ✅ Very active |
 | **[LobeChat](#3-lobechat)** | Chat UI | ✅ | ⚠️ (Node env workaround) | ✅ (DALL·E via OpenAI) | ❌ | Docker / Vercel | Beginner | ✅ Very active |
 | **[NextChat](#4-nextchat-chatgpt-next-web)** | Chat UI | ✅ | ⚠️ (Node env workaround) | ❌ | ❌ | Docker / Vercel | Beginner | ✅ Active |
@@ -34,8 +34,8 @@ uses a **self-signed TLS certificate**. Users receive a bearer token
 | **[big-AGI](#6-big-agi)** | Chat UI | ✅ | ⚠️ (Browser / OS cert store) | ❌ | ❌ | Vercel / self-host | Beginner | ✅ Active |
 | **[AnythingLLM](#7-anythingllm)** | Chat + RAG | ✅ | ⚠️ (Docker env workaround) | ❌ | ❌ | Docker / Desktop | Intermediate | ✅ Active |
 | **[ComfyUI](#8-comfyui)** | Image/Video Workbench | ✅ (via custom nodes) | ⚠️ (Python env / code patch) | ✅ (native) | ✅ (AnimateDiff, Wan, etc.) | Git / Docker / pip | Advanced | ✅ Very active |
-| **[ComfyUI-AI-CustomURL](#9-comfyui-ai-customurl)** | ComfyUI Plugin | ✅ (designed for it) | ⚠️ (Python env) | ✅ | ✅ | ComfyUI Manager | Intermediate | ✅ Active |
-| **[AUTOMATIC1111](#10-automatic1111)** | Image Gen UI | ❌ (local inference only) | N/A | ✅ (native) | ⚠️ (Extensions) | Git / Webui script | Intermediate | ⚠️ Maintenance mode |
+| **[ComfyUI-AI-CustomURL](#9-comfyui-ai-customurl-plugin)** | ComfyUI Plugin | ✅ (designed for it) | ⚠️ (Python env) | ✅ | ✅ | ComfyUI Manager | Intermediate | ✅ Active |
+| **[AUTOMATIC1111](#10-automatic1111-stable-diffusion-webui)** | Image Gen UI | ❌ (local inference only) | N/A | ✅ (native) | ⚠️ (Extensions) | Git / Webui script | Intermediate | ⚠️ Maintenance mode |
 | **[Fooocus](#11-fooocus)** | Image Gen UI | ❌ (local inference only) | N/A | ✅ (native) | ❌ | Git / standalone | Beginner | ⚠️ Low activity |
 | **[Pinokio](#12-pinokio)** | AI App Browser | ✅ (via installed apps) | ⚠️ (depends on app) | ✅ (via apps) | ✅ (via apps) | Desktop installer | Beginner | ✅ Active |
 | **[Stability Matrix](#13-stability-matrix)** | AI App Manager | ❌ (manages local apps) | N/A | ✅ (via managed apps) | ✅ (via ComfyUI) | Desktop installer | Beginner | ✅ Active |
@@ -50,8 +50,8 @@ uses a **self-signed TLS certificate**. Users receive a bearer token
 
 | Field | Value |
 |-------|-------|
-| **GitHub** | https://github.com/an internal client/an internal client |
-| **Install** | `docker run -d -p 3000:8080 -v an internal client:/app/backend/data --name an internal client ghcr.io/an internal client/an internal client:main` |
+| **GitHub** | https://github.com/open-webui/open-webui |
+| **Install** | `docker run -d -p 3000:8080 -v open-webui:/app/backend/data --name open-webui ghcr.io/open-webui/open-webui:main` |
 | **Custom Base URL** | ✅ Yes — set via env `OPENAI_API_BASE_URLS` or Admin Panel → Settings → Connections |
 | **Self-Signed TLS** | ✅ Yes — mount `tls.crt` into container, set `REQUESTS_CA_BUNDLE` / `SSL_CERT_FILE`; or `REQUESTS_VERIFY=False` for dev |
 | **Image Generation** | ✅ Yes — supports OpenAI DALL·E, AUTOMATIC1111, and ComfyUI as image backends |
@@ -66,9 +66,9 @@ docker run -d -p 3000:8080 \
   -e OPENAI_API_KEYS="lgw_your_token_here" \
   -e REQUESTS_CA_BUNDLE=/certs/tls.crt \
   -v ~/.config/llm-gateway/tls.crt:/certs/tls.crt:ro \
-  -v an internal client:/app/backend/data \
-  --name an internal client \
-  ghcr.io/an internal client/an internal client:main
+  -v open-webui:/app/backend/data \
+  --name open-webui \
+  ghcr.io/open-webui/open-webui:main
 ```
 Then open `http://localhost:3000`. The gateway models appear in the model
 dropdown. Image generation can be configured in Admin Panel → Settings →
@@ -512,9 +512,9 @@ docker run -d -p 3000:8080 \
   -e OPENAI_API_KEYS="lgw_your_token_here" \
   -e REQUESTS_CA_BUNDLE=/certs/tls.crt \
   -v ~/.config/llm-gateway/tls.crt:/certs/tls.crt:ro \
-  -v an internal client:/app/backend/data \
-  --name an internal client \
-  ghcr.io/an internal client/an internal client:main
+  -v open-webui:/app/backend/data \
+  --name open-webui \
+  ghcr.io/open-webui/open-webui:main
 ```
 
 ### LobeChat

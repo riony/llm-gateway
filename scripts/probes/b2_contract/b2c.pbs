@@ -1,0 +1,53 @@
+#!/bin/bash
+#PBS -N llmgw_b2c
+#PBS -q SCHEDULER_QUEUE
+#PBS -P PBS_PROJECT
+#PBS -l select=1:ncpus=16:ngpus=1:mem=128gb
+#PBS -l walltime=01:45:00
+#PBS -j oe
+#PBS -o /home/CLUSTER_USER/llm-gateway/logs/probes/b2-contract/
+# B2.0 engine contract probe (scripts/probes/b2_contract/README.md). ONE job, ONE GPU, arms one
+# after another: the large-tier image (SGLang 0.5.18), the small-tier image (qwen38) and the
+# medium image (vLLM 0.31) as deployed (fcfs) and with --scheduling-policy priority. Each arm:
+# gemma-3-4b-it, one running slot, launched by the production code (arm.sh), keyed with a key
+# derived from a THROWAWAY secret (the production secret is never read). Never worker.pbs,
+# never the registry or the gateway; synthetic prompts only. B2C_ARMS selects arms.
+set -u
+D=/home/CLUSTER_USER/llm-gateway/logs/probes/b2-contract
+OUT="$D/run-${PBS_JOBID%%.*}"
+mkdir -p "$OUT" && chmod 700 "$OUT"
+echo "node $(hostname) job ${PBS_JOBID} start $(date -Iseconds) CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-unset}"
+T0=$(date +%s)
+# shellcheck disable=SC1091
+source "$D/arm.sh"
+
+SECRET="$OUT/throwaway.secret"
+(umask 077; python3 -c 'import secrets; print(secrets.token_hex(48))' > "$SECRET")
+FP="$(python3 "$D/backends/llmgw_worker_key.py" fingerprint "$SECRET")"
+KEYDIR="$(umask 077; mktemp -d -p /dev/shm llmgw-key.XXXXXX)"
+python3 "$D/backends/llmgw_worker_key.py" derive "$SECRET" "${PBS_JOBID}" "$KEYDIR" "$FP" > "$OUT/derive.out" 2>&1
+echo "derive rc=$? (a throwaway secret: nothing production)"
+
+for arm in ${B2C_ARMS:-sglang-large sglang-small vllm-fcfs vllm-prio}; do
+    A="$OUT/$arm"
+    mkdir -p "$A"
+    echo "==== arm ${arm} $(date -Iseconds)"
+    ( run_arm "${arm}" "$A" ) > "$A/arm.out" 2>&1
+    echo "arm ${arm} rc=$? | $(grep -E '^(ready|driver rc)=' "$A/arm.out" | tr '\n' ' ')"
+    grep -E '^\[.*\] .* done in' "$A/driver.out" 2>/dev/null | tr '\n' ' '
+    echo
+    if ! settle "$A"; then
+        echo "STOP: arm ${arm} left processes this job could not clear; remaining arms skipped"
+        break
+    fi
+done
+
+# evidence: the (throwaway) key appears in no output file; then the key and secret are removed
+KEY_HITS=0
+for f in "$OUT"/*/* "$OUT"/*.out; do
+    [ -f "$f" ] && grep -q -F -f "$KEYDIR/key" "$f" && { echo "KEY FOUND IN ${f#"$OUT"/}"; KEY_HITS=$((KEY_HITS + 1)); }
+done
+rm -rf "$KEYDIR" "$SECRET"
+REG_HITS=$(find /home/CLUSTER_USER/llm-gateway/state/workers/ -maxdepth 1 -name "${PBS_JOBID%%.*}*" 2>/dev/null | wc -l)
+echo "cleanup: key in outputs=${KEY_HITS} registry entries for this job=${REG_HITS} leftovers=[$(session_leftovers | wc -l)]"
+echo "done $(date -Iseconds) total $(( $(date +%s) - T0 ))s"
