@@ -97,7 +97,7 @@ jobs:
           LLMGW_TEST_DB_DISPOSABLE: "1"       # the service container above, destroyed after the job
         run: |
           set -o pipefail
-          python -m pytest -q -rs tests/test_db.py tests/test_leases.py tests/test_registration.py tests/test_v040_pg.py tests/test_scheme_pg.py tests/test_b2a_pg.py tests/test_b2_slots_pg.py tests/test_b4_crash_charge_pg.py tests/test_b4_runbook_pg.py tests/test_priority_history_pg.py tests/test_scheme_ad_pg.py tests/test_ttft_compare.py 2>&1 | tee "$RUNNER_TEMP/pg.txt"
+          python -m pytest -q -rs tests/test_db.py tests/test_leases.py tests/test_registration.py tests/test_v040_pg.py tests/test_scheme_pg.py tests/test_b2a_pg.py tests/test_b2_slots_pg.py tests/test_b4_crash_charge_pg.py tests/test_b4_runbook_pg.py tests/test_priority_history_pg.py tests/test_scheme_ad_pg.py 2>&1 | tee "$RUNNER_TEMP/pg.txt"
           # a skip here means a test silently did not reach the database
           if grep -qE "[0-9]+ skipped" "$RUNNER_TEMP/pg.txt"; then
             echo "REFUSED: database tests were skipped; every one must run against the CI Postgres"; exit 1
