@@ -7,7 +7,7 @@ length holds under sustained high utilisation. Test only; production GLM-5.3
 
 ## Setup
 
-- Job **64148** (`GLMR2`), COMPUTE_NODE_g05, 8×H200, one test job with the arms run
+- Job **64148** (`GLMR2`), node05, 8×H200, one test job with the arms run
   serially (owner rule: at most one live and one test job per model).
 - SGLang **v0.5.18** (`sglang_v0518.sif`). Recipe = round-1/hc2 cell F: TP8,
   ctx 503040, fp8_e4m3 KV, chunk 8192, EAGLE 5-1-6, max-running 40, page 64,
@@ -115,7 +115,7 @@ HiCache pays only during these bursts — but they carry half of all cold prefil
 (The ledger's `cached_tokens` is 0 for every GLM row: the worker does not report
 cache hits.)
 
-## Endurance — write_back ≥ 4 h (job 64262, g05)
+## Endurance — write_back ≥ 4 h (job 64262, node05)
 
 Same round-2 write_back engine (v0.5.18, mem 0.90 first rung, pool 581,888),
 bench legs at the start, 240 min sustained c20, the same legs again at the end.
@@ -135,7 +135,7 @@ bench legs at the start, 240 min sustained c20, the same legs again at the end.
 No drift at c16/c20; c12 ended 19% slower on TPOT, but the end value matches
 round 2's 22.9 ms, so the start reads low rather than the end degraded.
 
-## Container upgrade alone — v0.5.15 vs v0.5.18, production flags (job 64500, g05)
+## Container upgrade alone — v0.5.15 vs v0.5.18, production flags (job 64500, node05)
 
 First step of the split rollout: both containers booted serially in one test job
 with production 62794's exact flags and **no HiCache** (TP8, 503040 context, fp8 KV,

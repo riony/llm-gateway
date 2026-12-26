@@ -34,7 +34,7 @@ How the on-demand LLM gateway is put together as of Phase 6 close-out.
                                                       │ PBS schedules
                                                       ▼
                                                 ┌─────────────────────────┐
-                                                │ compute node (the GPU cluster-gXX) │
+                                                │ compute node (nodeXX)   │
                                                 │ apptainer exec --nv     │
                                                 │ sglang.launch_server    │
                                                 │   --tp 8                │
@@ -255,7 +255,7 @@ HTTPS request
 
 ## Why these choices
 
-- **Why register-on-shared storage, not call-the-gateway-back from the worker?**
+- **Why register-on-shared-storage, not call-the-gateway-back from the worker?**
   Compute nodes don't have outbound network policies set up for HTTP back to
   Tailscale. A shared filesystem is already there.
 - **Why one SSH connection, not many?** Multiplexing keeps the firewall story

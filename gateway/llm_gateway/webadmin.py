@@ -33,6 +33,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from .auth import AuthCtx, verify_request_ctx
+from .job_control import ControlUnavailable
 from .config import GatewayConfig
 
 log = logging.getLogger("llm_gateway.webadmin")
@@ -60,6 +61,15 @@ def _require_admin(request: Request, cfg: GatewayConfig) -> tuple[AuthCtx, bool]
     return ctx, ctx.is_superadmin
 
 
+def _require_serving_unlocked(cfg: GatewayConfig, group: str, superadmin: bool) -> None:
+    """A group marked `[group] serving_locked = true` has its serving policy, model
+    overrides and HF token managed by the centre: only the superadmin may write them."""
+    g = cfg.groups.get(group)
+    if g is not None and g.serving_locked and not superadmin:
+        raise HTTPException(403, f"serving settings for group {group} are managed by the centre "
+                                 "(serving_locked); ask the gateway administrator")
+
+
 async def _require_worker_access(app, ctx: AuthCtx, superadmin: bool, jid_short: str) -> None:
     """v0.3.44: a non-superadmin may act on or read a worker only if it belongs to their
     group. Live workers: the registry. Finished ones: job_history. Unknown: 404, since
@@ -77,6 +87,12 @@ async def _require_worker_access(app, ctx: AuthCtx, superadmin: bool, jid_short:
         raise HTTPException(404, "worker not found in registry or job history — cannot verify group ownership")
     if ctx.group not in groups:
         raise HTTPException(403, "worker does not belong to your group")
+    # v0.4.0 (review of 725fbdc): with identities involved, PBS decides ownership.
+    reg = app.state.registry
+    targets = [w for w in cache.values() if w.jobid.split(".")[0] == jid_short]
+    if reg.identity_context(ctx.group, targets):
+        if await reg.authoritative_group(jid_short) != ctx.group:
+            raise HTTPException(403, "PBS does not confirm this job belongs to your group")
 
 
 def _model_toml_info(spec) -> dict:
@@ -314,6 +330,130 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
                      "(task-end cadence); live %/ETA is on the workstation board"),
         }
 
+    @app.get("/v1/admin/priority")
+    async def priority_view(request: Request):
+        """v0.3.64 request priority (read-only): the mode, scope, settings and accounting,
+        the caller's own standing (computed with the caller's CURRENT token: role,
+        superadmin, permanent eligibility), and each tracked (group, user, model) with
+        its decayed score, requests in flight and level, highest first. Identity is
+        (group, user): superadmins see every group and the permanent lists; a group
+        admin sees only their own group."""
+        ctx, superadmin = _require_admin(request, cfg)
+        tr = app.state.priority
+        who = dict(user=ctx.user, role=ctx.role, group=ctx.group,
+                   superadmin=ctx.is_superadmin, token_prefix=ctx.token_prefix)
+        basis = tr.basis(ctx.user, ctx.role, superadmin=ctx.is_superadmin,
+                         token_prefix=ctx.token_prefix)
+        own = sorted({r["model"] for r in tr.table(group=ctx.group) if r["user"] == ctx.user})
+        models = []
+        for m in own:
+            d = tr.decide(model=m, **who)
+            models.append({"model": m, "score": d.score, "inflight": d.inflight, "priority": d.priority})
+        return {
+            "status": tr.status(),
+            "caller": {
+                "user": ctx.user, "group": ctx.group, "role": ctx.role, "superadmin": ctx.is_superadmin,
+                "scored": tr.scored(ctx.group), "basis": basis,
+                # a listed name only counts on a superadmin token (or a listed token prefix)
+                "permanent_listed_not_eligible": ctx.user in tr.settings.permanent_users
+                                                 and basis != "permanent",
+                "base_priority": tr.level(basis, 0),
+                "models": models,
+            },
+            "permanent_users": list(tr.settings.permanent_users) if superadmin else None,
+            "permanent_tokens": list(tr.settings.permanent_tokens) if superadmin else None,
+            "users": tr.table(group=None if superadmin else ctx.group),
+        }
+
+    @app.get("/v1/admin/capacity")
+    async def admission_preflight(request: Request, model: str, group: str | None = None):
+        """v0.3.59 read-only admission preflight: would a cold boot of `model` for `group`
+        (default: the caller's) be admitted NOW, and why -- the job shape (cohost: max
+        GPUs, summed cores and memory), the project's GPU cap and use, the node
+        constraints and the suitable nodes, the per-model ceiling, and where each fact
+        came from and when. It is the verdict the submit path uses (admission_verdict):
+        allowed, refused or unknown. Unknown = a read failed, returned nothing, did not
+        parse or is stale -- never a refusal, never verified capacity; a submit on an
+        unknown verdict goes ahead and is counted.
+
+        Reads only (qstat -Bf, qstat -f -F json, pbsnodes -a -F json, the registry). It
+        never submits, cancels or changes a job, and never touches the admission
+        counters. Group admins: their own group; superadmins: any group."""
+        ctx, superadmin = _require_admin(request, cfg)
+        gname = group or ctx.group
+        if gname and not _NAME_RE.match(gname):
+            raise HTTPException(400, "bad group name")
+        if not superadmin and gname != ctx.group:
+            raise HTTPException(403, "group admins may preflight only their own group")
+        grp = cfg.groups.get(gname) if gname else None
+        if gname and grp is None:
+            raise HTTPException(404, f"unknown group {gname!r}")
+        name = model
+        if grp is not None and (grp.aliases or {}).get(model):
+            name = grp.aliases[model]                    # one hop, as the request path
+        spec = cfg.models.get(name)
+        if spec is None:
+            raise HTTPException(404, f"unknown model: {model}")
+        served = spec.served_name
+        in_models = grp is not None and served in grp.models
+        route_only = grp is not None and served in (getattr(grp, "routed_models", ()) or ())
+        if grp is not None and not superadmin and not in_models and not route_only:
+            raise HTTPException(404, f"unknown model: {model}")          # as the request path
+        reg = app.state.registry
+        mode = str(getattr(cfg, "admission_control", "warn") or "warn")
+        base = {"requested_model": model, "model": served, "requested_group": gname, "mode": mode,
+                "unknown_policy": reg.ADMISSION_UNKNOWN_POLICY, "unknown_backstop": reg.unknown_backstop(),
+                "read_only": True, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}
+
+        def refused_route_only(group_name):
+            return {**base, "boot_group": group_name, "boot_path": "none (route-only)", "decision": "refused",
+                    "checks": [{"check": "route_only", "result": "refused",
+                                "detail": f"{served} is route-only for group {group_name}: it rides a consented "
+                                          f"provider's worker and is never cold-booted on this group's project"}],
+                    "facts": None, "sources": {}, "a_submit_now_would": "not be attempted (route-only)"}
+
+        if route_only:
+            return refused_route_only(gname)
+        if grp is not None and not in_models and gname != ctx.group:
+            # v0.3.61: a superadmin asked about ANOTHER group that neither serves nor routes
+            # the model. That group's requests are refused (404) at the group gate, so answer
+            # for that group -- not with the default-group boot only a superadmin's own
+            # request would make (live preflight 2026-09-29: "qwen3-4b for lab-a" read
+            # "allowed" for a submit no lab-a request can cause).
+            return {**base, "boot_group": None, "boot_path": "none (not available to this group)",
+                    "decision": "refused", "opted_out": reg.admission_opted_out(grp),
+                    "checks": [{"check": "not_served", "result": "refused",
+                                "detail": f"group {gname} neither serves nor routes {served}: a request from a "
+                                          f"{gname} token is refused (404) at the group gate and nothing is "
+                                          f"submitted. Omit group= to see a superadmin's own boot (default group)"}],
+                    "facts": None, "sources": {}, "a_submit_now_would": f"not be attempted (404 for group {gname})"}
+        # The group the submit is actually made for: the request path's boot group, or --
+        # when that group does not serve the model -- the default group, by the SAME rule
+        # _submit_inner applies (v0.3.59 review: the preflight evaluated the model TOML's
+        # project while the submit used the default group's).
+        requested = grp if in_models else None
+        eff = reg.submit_group(requested)
+        if eff is not None and served in (getattr(eff, "routed_models", ()) or ()):
+            return refused_route_only(eff.name)      # _submit_inner refuses this too
+        v = await reg.admission_verdict(spec, eff, reason="request", read_only=True)
+        opted_out = reg.admission_opted_out(eff)
+        if mode == "off":
+            would = "submit (admission off)"
+        elif v["decision"] == "allowed":
+            would = "submit"
+        elif v["decision"] == "unknown":
+            would = f"submit, counted as unknown (not a refusal; backstop: {reg.unknown_backstop()})"
+        elif mode == "enforce" and opted_out:
+            would = f"submit, logged as would-refuse (group {eff.name} is opted out of enforcement)"
+        else:
+            would = "be refused" if mode == "enforce" else "submit, logged as would-refuse (warn mode)"
+        path = ("group" if requested is not None else
+                f"default group {eff.name} (group {gname} does not serve {served})" if eff is not None else
+                "model TOML defaults (no default group)")
+        return {**base, "boot_group": getattr(eff, "name", None), "boot_path": path, "opted_out": opted_out,
+                "decision": v["decision"], "checks": v["checks"], "facts": v["facts"], "sources": v["sources"],
+                "a_submit_now_would": would}
+
     @app.get("/v1/admin/workers/{jobid}/pbs-stats")
     async def pbs_stats(request: Request, jobid: str):
         """On-demand PBS stats for a worker. Uses qstat -f for running jobs,
@@ -361,10 +501,11 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         return stats
 
     @app.post("/v1/admin/workers/{jobid}/replace")
-    async def replace_worker(request: Request, jobid: str, drain_timeout_seconds: int | None = None):
+    async def replace_worker(request: Request, jobid: str, drain_timeout_seconds: int | None = None, verify_only: bool = False):
         """v0.3.43: make-before-break reboot of a READY worker. Submits a successor
         (reason=replacement, exempt from the per-model ceiling), waits for it to be
-        ready, moves new traffic to it, drains the predecessor's in-flight requests
+        ready (and, for opted-in groups, verified and manually approved), moves new
+        traffic to it, drains the predecessor's in-flight requests
         (bounded by drain_timeout_seconds, default graceful_shutdown_seconds) and
         only then qdels it. Safe to call from a session served by that very worker:
         the caller's stream finishes on the old forward, its next request lands on
@@ -379,11 +520,14 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         if drain_timeout_seconds is not None and not (0 <= drain_timeout_seconds <= 86400):
             raise HTTPException(400, "drain_timeout_seconds must be 0..86400")
         try:
-            st = await app.state.registry.replace_worker(jid_short, drain_timeout_seconds)
+            st = (await app.state.registry.replace_worker(jid_short, drain_timeout_seconds, verify_only=True)
+                  if verify_only else await app.state.registry.replace_worker(jid_short, drain_timeout_seconds))
         except ValueError as e:
             raise HTTPException(400, str(e))
         except LookupError as e:
             raise HTTPException(404, str(e))
+        except ControlUnavailable:
+            raise
         except RuntimeError as e:
             raise HTTPException(409, str(e))
         log.info("webadmin: %s started replacement of %s -> %s (%s)", ctx.user, jid_short, st.get("new"), st.get("served"))
@@ -391,7 +535,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
 
     @app.get("/v1/admin/workers/{jobid}/replace")
     async def replace_status(request: Request, jobid: str):
-        """Progress of a replacement started with POST (phase booting|draining|retiring|done|failed)."""
+        """Progress and verification report for a replacement; approval is a separate POST."""
         ctx, superadmin = _require_admin(request, cfg)
         jid_short = jobid.split(".")[0]
         st = app.state.registry.replacements_status().get(jid_short)
@@ -400,6 +544,63 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         if not superadmin and st.get("group") != ctx.group:
             raise HTTPException(403, "worker does not belong to your group")
         return st
+
+    @app.post("/v1/admin/workers/{jobid}/verification/{decision}")
+    async def verification_decision(request: Request, jobid: str, decision: str):
+        """Sign off or reject one exact report. No bypass of a failed/expired check."""
+        ctx, superadmin = _require_admin(request, cfg)
+        _require_primary(request, cfg)
+        if decision not in ("approve", "reject") or not re.fullmatch(r"[0-9]{1,10}", jobid):
+            raise HTTPException(400, "numeric job id and approve/reject required")
+        st = app.state.registry.replacements_status().get(jobid)
+        if st is None:
+            raise HTTPException(404, "replacement not found on this gateway")
+        if not superadmin and st.get("group") != ctx.group:
+            raise HTTPException(403, "worker does not belong to your group")
+        try:
+            body = await request.json()
+        except ValueError:
+            raise HTTPException(400, "valid JSON required")
+        if not isinstance(body, dict) or set(body) != {"operation", "report_id"} or not all(isinstance(v, str) for v in body.values()):
+            raise HTTPException(400, "operation and report_id are required")
+        try:
+            return await app.state.registry.approve_verification(
+                jobid, body["operation"], body["report_id"],
+                f"{ctx.group}/{ctx.user}", reject=decision == "reject")
+        except ControlUnavailable:
+            raise
+        except (RuntimeError, KeyError, ValueError) as e:
+            raise HTTPException(409, str(e))
+
+    @app.post("/v1/admin/workers/{jobid}/retire")
+    async def retire_worker(request: Request, jobid: str, drain_timeout_seconds: int | None = None):
+        """v0.5.3: finish a replacement that FAILED AT RETIRING, with its existing successor.
+        The successor must be ready; the predecessor (excluded from routing since the
+        failure) is drained here and at the peers, then cancelled with a confirmed qdel; a
+        job PBS already ended counts as stopped. Never boots anything. Returns 202; poll
+        GET /v1/admin/workers/{jobid}/replace for the phase. 404 when there is nothing to
+        finish (use replace), 409 when refused (successor not ready, operation running).
+        Owners may retire only their own group's workers; superadmin any."""
+        ctx, superadmin = _require_admin(request, cfg)
+        _require_primary(request, cfg)
+        jid_short = jobid.split(".")[0]
+        if not re.match(r"^\d{1,10}$", jid_short):
+            raise HTTPException(400, "jobid must be numeric")
+        await _require_worker_access(app, ctx, superadmin, jid_short)
+        if drain_timeout_seconds is not None and not (0 <= drain_timeout_seconds <= 86400):
+            raise HTTPException(400, "drain_timeout_seconds must be 0..86400")
+        try:
+            st = await app.state.registry.retire_predecessor(jid_short, drain_timeout_seconds)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except LookupError as e:
+            raise HTTPException(404, str(e))
+        except ControlUnavailable:
+            raise
+        except RuntimeError as e:
+            raise HTTPException(409, str(e))
+        log.info("webadmin: %s started retirement of %s (successor %s)", ctx.user, jid_short, st.get("new"))
+        return JSONResponse(status_code=202, content=st)
 
     @app.get("/v1/admin/workers/{jobid}/logs")
     async def worker_logs(request: Request, jobid: str, lines: int = 200):
@@ -442,6 +643,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         group = str(body.get("group", "")).strip() or ctx.group
         if not superadmin and group != ctx.group:
             raise HTTPException(403, f"owners may only edit their own group ({ctx.group})")
+        _require_serving_unlocked(cfg, group, superadmin)
         serving = {k: body[k] for k in
                    ("idle_timeout_minutes", "walltime", "perpetual", "placement",
                     "models", "aliases", "shared_with", "shares_workers_with",
@@ -602,6 +804,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
                     sorted(cfg.shared_worker_groups(name) - {name}),
                 "max_monthly_tokens": g.max_monthly_tokens,
                 "owner_users": owners,
+                "serving_locked": g.serving_locked,
                 "member_count": members,
                 "monthly_tokens_used": used,
                 "budget_used_pct": round(used / g.max_monthly_tokens * 100, 1)
@@ -698,36 +901,72 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
     # ---- NEW: performance metrics dashboard (owner/admin) ----------------
 
     @app.get("/v1/admin/metrics")
-    async def metrics_dashboard(request: Request):
-        """Performance metrics dashboard — usage breakdowns, latency, worker stats.
+    async def metrics_dashboard(
+        request: Request,
+        range: str = "7d",
+        bucket: str = "day",
+        group: str | None = None,
+        since: str | None = None,
+        until: str | None = None,
+    ):
+        """Performance metrics dashboard: usage breakdowns, latency, worker stats.
 
         Super admin sees all groups; owners/admins see only their group.
         """
         ctx, superadmin = _require_admin(request, cfg)
         db = app.state.usage_db
 
-        # Determine scope
-        group_filter = None if superadmin else ctx.group
+        target_group = group or ("*" if superadmin else ctx.group)
+        win = await app.state.portal_group_usage_window(
+            ctx, group=target_group, range_key=range, bucket=bucket, since=since, until=until
+        )
 
-        # Time-range (default: last 7 days)
-        from datetime import datetime, timedelta
-        end = datetime.now()
-        start = end - timedelta(days=7)
+        from datetime import datetime, timezone
+        start_dt = datetime.fromtimestamp(win["since"], tz=timezone.utc)
+        end_dt = datetime.fromtimestamp(win["until"], tz=timezone.utc)
+        span_days = max(1, round((win["until"] - win["since"]) / 86400))
 
-        # Aggregate metrics
-        if group_filter:
-            rows = db.get_group_usage_by_model(group_filter) if hasattr(db, 'get_group_usage_by_model') else []
-            user_rows = db.get_group_usage_by_user(group_filter) if hasattr(db, 'get_group_usage_by_user') else []
-        else:
-            rows = db.get_all_models_usage() if hasattr(db, 'get_all_models_usage') else []
-            user_rows = db.get_all_users_usage() if hasattr(db, 'get_all_users_usage') else []
+        rows = [
+            {
+                "model": m,
+                "k": m,
+                "requests": v["requests"],
+                "prompt": v["prompt_tokens"],
+                "completion": v["completion_tokens"],
+                "cached": v["cached_tokens"],
+                "total_tokens": v["total_tokens"],
+                "errors": v["errors"],
+                "latency_ms": v["latency_ms"],
+                "ttft_ms": v["ttft_ms"],
+            }
+            for m, v in sorted(win["by_model"].items(), key=lambda kv: (-kv[1]["requests"], kv[0]))
+        ]
+        user_rows = [
+            {
+                "user": u["user"],
+                "k": u["user"],
+                "group_name": u["group"],
+                "display_name": u.get("display_name"),
+                "requests": u["requests"],
+                "prompt": u["prompt_tokens"],
+                "completion": u["completion_tokens"],
+                "cached": u["cached_tokens"],
+                "total_tokens": u["total_tokens"],
+                "errors": u["errors"],
+                "latency_ms": u["latency_ms"],
+                "ttft_ms": u["ttft_ms"],
+            }
+            for u in win["by_user"]
+        ]
 
-        # Worker stats from registry
+        # Worker stats from registry snapshot (never force a live PBS refresh here)
         worker_stats = {"total": 0, "warm": 0, "cold": 0, "by_group": {}}
         try:
-            cache = await app.state.registry.refresh(force=True)
+            cache = dict(getattr(app.state.registry, "_cache", {}) or {})
             for w in cache.values():
                 if not superadmin and w.group != ctx.group:
+                    continue
+                if target_group != "*" and w.group != target_group:
                     continue
                 worker_stats["total"] += 1
                 if w.state == "ready":
@@ -746,35 +985,42 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
             models_info.append(_model_toml_info(spec))
 
         # Group budgets
-        groups_info = []
-        for gname, gspec in sorted(cfg.groups.items()):
-            if not superadmin and gname != ctx.group:
-                continue
-            used = db.monthly_total(gname)
-            groups_info.append({
-                "name": gname,
-                "pbs_project": gspec.pbs_project,
-                "queue": gspec.queue,
-                "models": list(gspec.models),
-                "placement": gspec.placement,
-                "max_monthly_tokens": gspec.max_monthly_tokens,
-                "monthly_tokens_used": used,
-                "budget_used_pct": round(used / gspec.max_monthly_tokens * 100, 1)
-                                   if gspec.max_monthly_tokens else None,
-                "idle_timeout_minutes": gspec.idle_timeout_minutes,
-                "walltime": gspec.walltime,
-            })
+        def _build_groups_info():
+            out = []
+            for gname, gspec in sorted(cfg.groups.items()):
+                if not superadmin and gname != ctx.group:
+                    continue
+                used = db.monthly_total(gname)
+                out.append({
+                    "name": gname,
+                    "pbs_project": gspec.pbs_project,
+                    "queue": gspec.queue,
+                    "models": list(gspec.models),
+                    "placement": gspec.placement,
+                    "max_monthly_tokens": gspec.max_monthly_tokens,
+                    "monthly_tokens_used": used,
+                    "budget_used_pct": round(used / gspec.max_monthly_tokens * 100, 1)
+                                       if gspec.max_monthly_tokens else None,
+                    "idle_timeout_minutes": gspec.idle_timeout_minutes,
+                    "walltime": gspec.walltime,
+                })
+            return out
+
+        groups_info = await asyncio.to_thread(_build_groups_info)
 
         return {
             "viewer": {"user": ctx.user, "group": ctx.group,
                        "superadmin": superadmin},
-            "time_range": {"start": start.isoformat(), "end": end.isoformat(),
-                           "days": 7},
+            "time_range": {"start": start_dt.isoformat(), "end": end_dt.isoformat(),
+                           "days": span_days, "range": win["range"],
+                           "since": win["since"], "until": win["until"],
+                           "timezone": win["timezone"]},
             "models": models_info,
             "groups": groups_info,
             "workers": worker_stats,
             "usage_by_model": rows,
             "usage_by_user": user_rows,
+            "window": win,
         }
 
     # ---- NEW: model deployment customization (owner/admin) ---------------
@@ -818,6 +1064,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
             raise HTTPException(400, "group is required")
         if not superadmin and target_group != ctx.group:
             raise HTTPException(403, "cannot set overrides for another group")
+        _require_serving_unlocked(cfg, target_group, superadmin)
         overrides = body.get("overrides", {})
         if not isinstance(overrides, dict):
             raise HTTPException(400, "overrides must be an object")
@@ -898,6 +1145,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
             group = ctx.group
         if not superadmin and group != ctx.group:
             raise HTTPException(403, "cannot clear overrides for another group")
+        _require_serving_unlocked(cfg, group, superadmin)
         from .config import update_model_overrides
         # Check if an override actually exists before clearing
         gspec = cfg.groups.get(group)
@@ -927,6 +1175,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         _require_primary(request, cfg)
         if not superadmin and group != ctx.group:
             raise HTTPException(403, "cannot set HF token for another group")
+        _require_serving_unlocked(cfg, group, superadmin)
         if group not in cfg.groups:
             raise HTTPException(404, f"group {group} not found")
         try:
@@ -973,6 +1222,7 @@ def register_admin_routes(app: FastAPI, cfg: GatewayConfig) -> None:
         _require_primary(request, cfg)
         if not superadmin and group != ctx.group:
             raise HTTPException(403, "cannot clear HF token for another group")
+        _require_serving_unlocked(cfg, group, superadmin)
         if group not in cfg.groups:
             raise HTTPException(404, f"group {group} not found")
         token_path = f"{cfg.cluster_llm_gateway_home}/secrets/hf_token_{group}"

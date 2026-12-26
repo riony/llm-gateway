@@ -1,0 +1,32 @@
+{
+ "attention_backend": {
+  "compressed": "dsv4",
+  "nsa": "dsa",
+  "tokenspeed_mla": "cutedsl_mla with --kv-cache-dtype fp8_e4m3 (trtllm_mla for prefill), and --speculative-attention-mode decode with speculative decoding"
+ },
+ "decode_attention_backend": {
+  "compressed": "dsv4",
+  "nsa": "dsa",
+  "tokenspeed_mla": "cutedsl_mla with --kv-cache-dtype fp8_e4m3 (trtllm_mla for prefill), and --speculative-attention-mode decode with speculative decoding"
+ },
+ "moe_a2a_backend": {
+  "flashinfer": "flashinfer_nvlink_one_sided"
+ },
+ "prefill_attention_backend": {
+  "compressed": "dsv4",
+  "nsa": "dsa",
+  "tokenspeed_mla": "cutedsl_mla with --kv-cache-dtype fp8_e4m3 (trtllm_mla for prefill), and --speculative-attention-mode decode with speculative decoding"
+ },
+ "speculative_draft_attention_backend": {
+  "compressed": "dsv4",
+  "nsa": "dsa",
+  "tokenspeed_mla": "cutedsl_mla with --kv-cache-dtype fp8_e4m3 (trtllm_mla for prefill), and --speculative-attention-mode decode with speculative decoding"
+ },
+ "speculative_moe_a2a_backend": {
+  "flashinfer": "flashinfer_nvlink_one_sided"
+ },
+ "tool_call_parser": {
+  "glm45": "glm",
+  "qwen25": "qwen"
+ }
+}

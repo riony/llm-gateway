@@ -123,6 +123,8 @@ def test_lost_lease_blocks_progress():
 # ============================================================ 4: ownership = Postgres lease
 def _lease_reg():
     reg = _replace_reg({"90000": _wi(90000)}, cfg=_cfg(postgres_dsn="postgresql://x", submit_lease_mode="enforce"))
+    # The lease store is faked below; model its writable prerequisite too.
+    reg.job_control.check_database = AsyncMock(return_value=(True, ""))
     reg._replace_claim = W.WorkerRegistry._replace_claim.__get__(reg)
     return reg
 
@@ -136,17 +138,17 @@ def test_replace_ownership_uses_the_lease_with_a_unique_operation_owner():
         owners.append((served, owner))
         return True, None
     with patch.object(L, "acquire", AsyncMock(side_effect=acquire)):
-        st = _run(reg._replace_claim("90000", {"op": "GATEWAY_HOST.1#aa", "group": "gateway-admin"}, 600))
-    assert st is None and owners == [("replace:90000", "GATEWAY_HOST.1#aa")]
+        st = _run(reg._replace_claim("90000", {"op": "gateway-a.1#aa", "group": "gateway-admin"}, 600))
+    assert st is None and owners == [("replace:90000", "gateway-a.1#aa")]
     reg._replace_marker_claim.assert_not_called()
 
 
 def test_lease_held_by_another_operation_refuses():
     from llm_gateway.db import leases as L
     reg = _lease_reg()
-    holder = L.Lease(served_name="replace:90000", slot=0, owner="GATEWAY_HOST.2#bb", grp=None, acquired_at=0, expires_at=9e12)
+    holder = L.Lease(served_name="replace:90000", slot=0, owner="gateway-a.2#bb", grp=None, acquired_at=0, expires_at=9e12)
     with patch.object(L, "acquire", AsyncMock(return_value=(False, holder))):
-        with pytest.raises(RuntimeError, match="already in progress on GATEWAY_HOST.2"):
+        with pytest.raises(RuntimeError, match="already in progress on gateway-a.2"):
             _run(reg.replace_worker("90000"))
     reg._submit.assert_not_called()
 
@@ -185,10 +187,10 @@ def test_two_operations_reclaiming_an_expired_lease_get_one_winner():
 
 def test_marker_removal_is_scoped_to_the_operation():
     reg = WorkerRegistry(cfg=_cfg(), ssh=SimpleNamespace(exec_remote=AsyncMock(return_value=(0, "", ""))))
-    _run(reg._replace_marker_remove("90000", "GATEWAY_HOST.1#aa"))
+    _run(reg._replace_marker_remove("90000", "gateway-a.1#aa"))
     cmd = reg.ssh.exec_remote.await_args.args[0][-1]
-    assert 'grep -qF \'"op":"GATEWAY_HOST.1#aa"\'' in cmd and "then rm -f" in cmd
-    assert '"op"' in WorkerRegistry._marker_body({"op": "GATEWAY_HOST.1#aa", "old": "90000"}, 60)
+    assert 'grep -qF \'"op":"gateway-a.1#aa"\'' in cmd and "then rm -f" in cmd
+    assert '"op"' in WorkerRegistry._marker_body({"op": "gateway-a.1#aa", "old": "90000"}, 60)
 
 
 def test_marker_removal_leaves_another_operations_marker(tmp_path):
@@ -437,13 +439,14 @@ def test_cohost_capacity_refuses_a_node_without_the_cores_or_memory(tmp_path):
     jobs = json.dumps({"Jobs": {"1.PBS_SERVER": {"job_state": "R", "project": "course", "Resource_List": {"ngpus": 1}}}})
 
     def node(free_cpus, free_mem_kb):
-        return json.dumps({"nodes": {"g01": {"state": "free", "resources_available": {
+        return json.dumps({"nodes": {"node01": {"state": "free", "resources_available": {
             "ngpus": 8, "ncpus": 100, "Qlist": "SCHEDULER_QUEUE", "mem": "2113276116kb"}, "resources_assigned": {
             "ngpus": 7, "ncpus": 100 - free_cpus, "mem": f"{2113276116 - free_mem_kb}kb"}}}})
     cfg = SimpleNamespace(groups={"course-101": grp}, models=specs)
     for free_cpus, free_mem_gb, ok in ((12, 400, False), (40, 100, False), (40, 400, True)):
         reg = WorkerRegistry(cfg=cfg, ssh=SimpleNamespace(exec_remote=AsyncMock(side_effect=[
-            (0, "max_run_res.ngpus = [p:course=2]", ""), (0, jobs, ""), (0, node(free_cpus, free_mem_gb * 1024 ** 2), "")])))
+            (0, "Server: cluster1\n    max_run_res.ngpus = [p:course=2]", ""), (0, jobs, ""),
+            (0, node(free_cpus, free_mem_gb * 1024 ** 2), "")])))
         cap = _run(reg.pbs_capacity(specs["qwen3-4b"], grp))
         assert cap["ok"] is ok, (free_cpus, free_mem_gb, cap)
         if not ok:
@@ -536,6 +539,7 @@ def test_prewalltime_successor_claim_is_tracked():
                          ssh=SimpleNamespace())
     reg.refresh = AsyncMock(return_value={"1": _wi(1)})
     reg.find_pending_submit = AsyncMock(return_value=None)
+    reg.find_inflight_job = AsyncMock(return_value=None)   # v0.3.63: loop defers to PBS too
     reg._walltime_seconds_for = lambda served, w: 3600
     reg._worker_remaining_seconds = lambda w, s: 60.0
     reg.claim_submit_marker = AsyncMock(return_value={"gateway_id": "g"})

@@ -20,6 +20,7 @@ from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
 
 from .config import GatewayConfig, ModelSpec
+from .slots import SlotRefused
 from .workers import WorkerRegistry, LocalForward
 
 log = logging.getLogger("llm_gateway.proxy")
@@ -159,6 +160,247 @@ def _scrub_headers(h: dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in h.items() if k.lower() not in _HOP_HEADERS}
 
 
+_CLIENT_CREDENTIAL_HEADERS = {"authorization", "x-api-key", "api-key", "proxy-authorization"}
+
+
+def _upstream_headers(h: dict[str, str], fwd, registry) -> dict[str, str]:
+    """v0.4.0: an identity worker runs as a group's own account; it gets ITS per-job key and
+    never the client's gateway token (review of 725fbdc). B2a: the same for a keyed
+    gateway-launched worker. Every other worker: the client's headers as before.
+
+    B2a: every client-sent x-override-* header is dropped, for every worker. A keyed server
+    runs with SGLANG_ENABLE_REQUEST_HEADER_OVERRIDES=1, where x-override-rid and
+    x-override-priority set the request id and priority; only the gateway may set them."""
+    out = {k: v for k, v in _scrub_headers(h).items() if not k.lower().startswith("x-override-")}
+    bearer_fn = getattr(registry, "worker_bearer", None)
+    bearer = bearer_fn(getattr(fwd, "worker", None)) if callable(bearer_fn) else None
+    if bearer is None:
+        return out
+    # every header the gateway itself accepts as a credential (auth._extract_bearer:
+    # Authorization, x-api-key) -- review of f2cc64f, finding 1
+    out = {k: v for k, v in out.items() if k.lower() not in _CLIENT_CREDENTIAL_HEADERS}
+    if bearer:
+        out["Authorization"] = f"Bearer {bearer}"
+    else:
+        log.error("identity worker %s: no worker key; forwarding WITHOUT credentials (it will refuse)",
+                  getattr(getattr(fwd, "worker", None), "jobid", "?"))
+    return out
+
+
+def _mark(scanner, event: str) -> None:
+    """v0.4.2 event timing; a scanner without mark() (a stand-in, a partial deploy) is fine."""
+    fn = getattr(scanner, "mark", None)
+    if callable(fn):
+        fn(event)
+
+
+# ---------- B2.1: requests holding a concurrency slot -------------------------
+
+_PUMP_END = object()
+_NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+
+
+class _EngineEnd:
+    """B2.1 (review of ef032d4, finding 1): a clean HTTP end is not proof that the ENGINE
+    finished. A slot is released only on the protocol's own terminal evidence: on an SSE
+    stream, `data: [DONE]` (OpenAI chat/completions), a Responses `response.completed` or
+    `response.incomplete`, or an Anthropic `message_stop`; on any other response, a body that
+    is exactly one complete JSON document (an error answer included: the engine refused it).
+    An `error` event is not evidence (the engine may still hold the request). Whatever else
+    ends leaves the slot uncertain."""
+
+    _TERMINAL = {"message_stop", "response.completed", "response.incomplete"}
+    _CAP = 64 << 20
+
+    def __init__(self, content_type: str | None):
+        self.sse = "text/event-stream" in (content_type or "").lower()
+        self.seen = False
+        self._buf = bytearray()
+        self._overflow = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self._overflow or (self.sse and self.seen):
+            return
+        self._buf += chunk
+        if self.sse:
+            while True:
+                i = self._buf.find(b"\n")
+                if i < 0:
+                    break
+                line = bytes(self._buf[:i]).strip()
+                del self._buf[:i + 1]
+                self._line(line)
+        if len(self._buf) > self._CAP:
+            self._overflow, self._buf = True, bytearray()      # cannot verify: uncertain
+
+    def _line(self, line: bytes) -> None:
+        if line.startswith(b"event:"):
+            self.seen = self.seen or line[6:].strip().decode("utf-8", "replace") in self._TERMINAL
+        elif line.startswith(b"data:"):
+            payload = line[5:].strip()
+            if payload == b"[DONE]":
+                self.seen = True
+            elif b'"type"' in payload:
+                try:
+                    d = json.loads(payload)
+                except ValueError:
+                    return
+                if isinstance(d, dict) and d.get("type") in self._TERMINAL:
+                    self.seen = True
+
+    def complete(self) -> bool:
+        if self._overflow:
+            return False
+        if self.sse:
+            if self._buf and not self.seen:
+                self._line(bytes(self._buf).strip())           # a last line without its newline
+            return self.seen
+        try:
+            json.loads(bytes(self._buf))
+            return True
+        except ValueError:
+            return False
+
+
+class _SlotPump:
+    """B2.1 (docs/B2_SLOTS.md): the worker's response to a scheme request that holds a
+    concurrency slot is read by its OWN task, so a client that leaves never interrupts the
+    upstream read (Starlette cancels the response task inside that read, which would leave the
+    stream unusable). Chunks go to the client while it listens; once it has gone the pump asks
+    the engine to stop (best effort, only where the request carried an id) and reads on to the
+    engine's end. The slot is released only there; a read that fails leaves it uncertain.
+    The pump owns the response, the client and the in-flight count from here on."""
+
+    def __init__(self, upstream_resp, client, fwd, registry, slot, inflight_end):
+        self.resp, self.client, self.fwd, self.registry = upstream_resp, client, fwd, registry
+        self.slot, self.inflight_end = slot, inflight_end
+        self.q: asyncio.Queue = asyncio.Queue(maxsize=64)
+        self.client_gone = False
+        self.task = slot.svc.spawn(self._run())
+
+    async def _run(self) -> None:
+        err = None
+        end = _EngineEnd(self.resp.headers.get("content-type"))
+        try:
+            async for chunk in self.resp.aiter_raw():
+                end.feed(chunk)
+                if not self.client_gone:
+                    await self.q.put(chunk)
+            if end.complete():
+                await self.slot.done("drained" if self.client_gone else "complete")
+            else:
+                await self.slot.lost("upstream ended without the engine's terminal event")
+        except Exception as e:
+            err = e
+            # Review of 9e1f47d: evidence already read stays evidence. A transport failure
+            # AFTER the engine's terminal event (or a complete JSON answer) does not undo the
+            # engine's completion: release, and leave the failure to the client and the
+            # forward's accounting (the consumer still gets it). Without that evidence, held.
+            if end.complete():
+                log.warning("upstream for %s failed after the engine's terminal event (%s); slot released",
+                            self.fwd.served_name, type(e).__name__)
+                await self.slot.done(f"terminal event read, then {type(e).__name__}")
+            else:
+                await self.slot.lost(f"upstream read failed: {type(e).__name__}")
+        finally:
+            self.inflight_end(self.fwd)
+            with contextlib.suppress(Exception):
+                await self.resp.aclose()
+            with contextlib.suppress(Exception):
+                await self.client.aclose()
+        if not self.client_gone:
+            await self.q.put(err if err is not None else _PUMP_END)
+
+    def client_left(self) -> None:
+        if self.client_gone:
+            return
+        self.client_gone = True
+        while not self.q.empty():
+            self.q.get_nowait()
+        if not self.task.done():
+            self.slot.svc.counters["drains"] += 1
+            self.slot.svc.spawn(self.slot.abort_upstream(self.fwd, self.registry))
+
+
+async def _slot_after_send(send_task, client, fwd, registry, slot, inflight_end) -> None:
+    """B2.1: the client left before the worker answered. The engine may already be working,
+    so the exchange continues here: an answer is drained to its end, a request that never
+    reached the worker is released, any other failure leaves the slot uncertain."""
+    try:
+        resp = await send_task
+    except _NOT_DELIVERED as e:              # _send_counted already ended the in-flight count
+        await slot.done(f"not delivered ({type(e).__name__})")
+        with contextlib.suppress(Exception):
+            await client.aclose()
+        return
+    except BaseException as e:
+        await slot.lost(f"upstream failed before answering: {type(e).__name__}")
+        with contextlib.suppress(Exception):
+            await client.aclose()
+        return
+    _SlotPump(resp, client, fwd, registry, slot, inflight_end).client_left()
+
+
+def _slot_response(upstream_resp, client, fwd, registry, slot, scanner, inflight_end) -> StreamingResponse:
+    """proxy_passthrough's response for a slot request: the client reads from the pump."""
+    pump = _SlotPump(upstream_resp, client, fwd, registry, slot, inflight_end)
+    tail = _StreamTail()
+    closed = {"done": False}
+    status = upstream_resp.status_code
+
+    async def _finish(outcome: str) -> None:
+        if closed["done"]:
+            return
+        closed["done"] = True
+        if outcome == "cancelled":
+            pump.client_left()
+        if outcome == "complete" or (outcome == "cancelled" and tail.done):
+            if status < 400:
+                fwd.consecutive_failures = 0
+            if scanner is not None:
+                scanner.finish(status)
+        elif outcome == "upstream_error":
+            if scanner is not None:
+                scanner.finish(502)
+            if await _register_forward_failure(registry, fwd, immediate=False):
+                log.warning("invalidated wedged forward for %s (port %d) after %d failures (mid-stream)",
+                            fwd.served_name, fwd.local_port, _FORWARD_FAILURE_LIMIT)
+        elif scanner is not None:
+            scanner.finish(499)
+
+    async def body_iter() -> AsyncIterator[bytes]:
+        outcome = "cancelled"
+        try:
+            while True:
+                item = await pump.q.get()
+                if item is _PUMP_END:
+                    outcome = "complete"
+                    break
+                if isinstance(item, Exception):
+                    outcome = "upstream_error"
+                    log.warning("upstream stream for %s failed mid-response (port %d): %s",
+                                fwd.served_name, fwd.local_port, item)
+                    raise item
+                tail.feed(item)
+                if scanner is not None:
+                    scanner.feed(item)
+                yield item
+        finally:
+            await _finish(outcome)
+
+    out_headers = {
+        k: v for k, v in upstream_resp.headers.items()
+        if k.lower() not in {"transfer-encoding", "connection", "content-length"}
+    }
+    return _GuardedStreamingResponse(
+        body_iter(),
+        on_close=lambda: _finish("cancelled"),
+        status_code=status,
+        headers=out_headers,
+        media_type=upstream_resp.headers.get("content-type"),
+    )
+
+
 # ---------- direct pass-through ----------------------------------------------
 
 async def _send_counted(client, req, fwd, inflight_end):
@@ -180,6 +422,8 @@ async def proxy_passthrough(
     cfg: GatewayConfig,
     scanner=None,   # UsageScanner | None — tee response bytes for accounting
     registry=None,  # WorkerRegistry | None — to invalidate dead forwards
+    slot=None,      # B2.1 slots.Slot | None — a scheme request's concurrency slot
+    extra_headers=None,  # B2.2: gateway headers (priority carriers), added after the filtering
 ) -> StreamingResponse:
     # Use localhost (not 127.0.0.1) — some campus web filters MITM
     # HTTP traffic whose Host: header contains a loopback literal.
@@ -195,16 +439,49 @@ async def proxy_passthrough(
         pool=5.0,
     )
     client = httpx.AsyncClient(timeout=timeout)
+    extra: dict = dict(extra_headers or {})
+    if slot is not None:
+        # B2.1: write-ahead -- the slot is marked dispatched BEFORE the request leaves; if
+        # that cannot be recorded the request is not sent. Then the slot's request id goes
+        # into whichever carrier this engine honours.
+        _w = getattr(fwd, "worker", None)
+        _keyed = bool(getattr(_w, "worker_key", False))
+        try:
+            await slot.dispatch(getattr(_w, "jobid", "") or "", _keyed)
+        except SlotRefused as e:
+            await client.aclose()
+            if scanner is not None:
+                scanner.finish(e.status)
+            raise HTTPException(status_code=e.status, detail=e.detail, headers=e.headers())
+        body, slot_extra = slot.apply_carrier(body, path.lstrip("/"), _keyed)
+        extra.update(slot_extra)
     req = client.build_request(
-        method, upstream, content=body, headers=_scrub_headers(headers)
+        method, upstream, content=body, headers={**_upstream_headers(headers, fwd, registry), **extra}
     )
     # Phase 3b (v0.3.27): least-request routing reads this per-worker count.
     _inflight_end = getattr(registry, "inflight_end", None) or (lambda _f: None)
     if registry is not None and hasattr(registry, "inflight_begin"):
         registry.inflight_begin(fwd)
+    if scanner is not None:
+        scanner.forwarded = True        # v0.3.64: handed to the worker (unset below if it never got there)
+        _mark(scanner, "dispatched")    # v0.4.2: event timing
+    send_task = None
     try:
-        upstream_resp = await _send_counted(client, req, fwd, _inflight_end)
+        if slot is None:
+            upstream_resp = await _send_counted(client, req, fwd, _inflight_end)
+        else:
+            # B2.1: shielded, so a client that leaves does not cancel the exchange itself
+            send_task = asyncio.ensure_future(_send_counted(client, req, fwd, _inflight_end))
+            upstream_resp = await asyncio.shield(send_task)
     except asyncio.CancelledError:
+        if slot is not None:
+            # B2.1: the engine may already be working; settle the slot from its answer. That
+            # task owns settlement from now on: the request handler must not touch the slot.
+            slot.hand_off()
+            slot.svc.spawn(_slot_after_send(send_task, client, fwd, registry, slot, _inflight_end))
+            if scanner is not None:
+                scanner.finish(499)
+            raise
         # v0.3.46: cancelled before the upstream answered. _send_counted already ended
         # the in-flight count; record the request and close the client before re-raising.
         with contextlib.suppress(Exception):
@@ -214,7 +491,10 @@ async def proxy_passthrough(
         raise
     except httpx.PoolTimeout as e:
         await client.aclose()
+        if slot is not None:
+            await slot.done("not delivered (PoolTimeout)")
         if scanner is not None:
+            scanner.forwarded = False   # never left the gateway
             scanner.finish(503)
         # Transient pool pressure is not a dead forward; count toward the
         # bounded threshold rather than tearing it down immediately.
@@ -222,12 +502,17 @@ async def proxy_passthrough(
         raise HTTPException(status_code=503, detail=f"upstream pool timeout: {e}")
     except httpx.ConnectTimeout as e:
         await client.aclose()
+        if slot is not None:
+            await slot.done("not delivered (ConnectTimeout)")
         if scanner is not None:
+            scanner.forwarded = False   # never reached the worker
             scanner.finish(504)
         await _register_forward_failure(registry, fwd, immediate=False)
         raise HTTPException(status_code=504, detail=f"upstream connect timeout: {e}")
     except httpx.ConnectError as e:
         await client.aclose()
+        if slot is not None:
+            await slot.done("not delivered (ConnectError)")
         # ConnectError = the forward is genuinely dead (stale tunnel / refused),
         # NOT slow. Invalidate immediately so the next request re-opens.
         invalidated = await _register_forward_failure(registry, fwd, immediate=True)
@@ -237,10 +522,13 @@ async def proxy_passthrough(
                 fwd.served_name, fwd.local_port, e,
             )
         if scanner is not None:
+            scanner.forwarded = False   # refused: never reached the worker
             scanner.finish(502)
         raise HTTPException(status_code=502, detail=f"upstream connect failed: {e}")
     except Exception as e:
         await client.aclose()
+        if slot is not None:
+            await slot.lost(f"upstream failed before answering: {type(e).__name__}")
         if scanner is not None:
             scanner.finish(502)
         # A read timeout / half-open tunnel is exactly what bounded invalidation
@@ -253,6 +541,9 @@ async def proxy_passthrough(
                 fwd.served_name, fwd.local_port, _FORWARD_FAILURE_LIMIT, e,
             )
         raise HTTPException(status_code=502, detail=f"upstream error: {e}")
+
+    if slot is not None:
+        return _slot_response(upstream_resp, client, fwd, registry, slot, scanner, _inflight_end)
 
     # v0.3.46: one idempotent finalizer shared by the body iterator and the guarded
     # response, so the request is accounted for exactly once whether the stream
@@ -330,6 +621,10 @@ async def proxy_with_coldstart_sse(
     cfg: GatewayConfig,
     scanner=None,   # UsageScanner | None
     group=None,     # GroupSpec | None — billing/placement for the boot
+    body_for=None,  # v0.3.64: (WorkerInfo) -> bytes, the body as sent to the worker that came up
+    slot=None,      # B2.1 slots.Slot | None — reserved during the boot, dispatched at the send
+    headers_for=None,  # B2.2: (WorkerInfo) -> (client headers, gateway headers added after filtering)
+    dispatch_refusal=None,  # B2.2: (WorkerInfo) -> str | None; refuses before dispatch when non-None
 ) -> StreamingResponse:
     """Cold-start path for streaming endpoints.
 
@@ -353,11 +648,24 @@ async def proxy_with_coldstart_sse(
                     elif phase == "booting":
                         yield f": loading model, {elapsed}s elapsed\n\n".encode()
                     elif phase == "ready" and fwd is not None:
+                        if dispatch_refusal is not None:
+                            why = dispatch_refusal(fwd.worker)
+                            if why is not None:
+                                if scanner is not None:
+                                    scanner.forwarded = False
+                                    scanner.finish(503)
+                                yield _sse_error(why, "scheme_priority_unavailable")
+                                return
+                        up_body = body_for(fwd.worker) if body_for else body
+                        client_headers, extra = headers_for(fwd.worker) if headers_for else (headers, {})
+                        extra = dict(extra)
                         yield f": worker ready after {elapsed}s, proxying\n\n".encode()
                         registry.inflight_begin(fwd)
                         counted_fwd = fwd
-                        if scanner is not None and fwd.worker:
-                            scanner.jobid = fwd.worker.jobid.split(".")[0]
+                        if scanner is not None:
+                            _mark(scanner, "boot_ready")
+                            if fwd.worker:
+                                scanner.jobid = fwd.worker.jobid.split(".")[0]
                         # Use 'localhost' (not 127.0.0.1) — some campus web
                         # filters MITM HTTP traffic whose Host: contains a
                         # loopback literal and return a 403 block page.
@@ -369,17 +677,54 @@ async def proxy_with_coldstart_sse(
                             pool=5.0,
                         )
                         client = httpx.AsyncClient(timeout=timeout)
+                        if slot is not None:
+                            # B2.1: write-ahead dispatch mark, then the request-id carrier
+                            _keyed = bool(getattr(fwd.worker, "worker_key", False))
+                            try:
+                                await slot.dispatch(getattr(fwd.worker, "jobid", "") or "", _keyed)
+                            except SlotRefused as e:
+                                await client.aclose()
+                                client = None
+                                if scanner is not None:
+                                    scanner.finish(e.status)
+                                yield _sse_error(e.detail, "concurrency_slot")
+                                return
+                            up_body, slot_extra = slot.apply_carrier(up_body, path.lstrip("/"), _keyed)
+                            extra.update(slot_extra)
                         req = client.build_request(
-                            method, upstream, content=body, headers=_scrub_headers(headers)
+                            method, upstream,
+                            content=up_body,
+                            headers={**_upstream_headers(client_headers, fwd, registry), **extra}
                         )
+                        if scanner is not None:
+                            scanner.forwarded = True    # v0.3.64: handed to the worker
+                            _mark(scanner, "dispatched")
+                        send_task = None
+                        if slot is not None:
+                            # B2.1: the in-flight count now ends with a failed send or the pump
+                            counted_fwd = None
+                            send_task = asyncio.ensure_future(
+                                _send_counted(client, req, fwd, registry.inflight_end))
                         try:
-                            upstream_resp = await client.send(req, stream=True)
+                            if send_task is None:
+                                upstream_resp = await client.send(req, stream=True)
+                            else:
+                                try:
+                                    upstream_resp = await asyncio.shield(send_task)
+                                except asyncio.CancelledError:
+                                    slot.hand_off()
+                                    slot.svc.spawn(_slot_after_send(send_task, client, fwd, registry, slot,
+                                                                    registry.inflight_end))
+                                    client = None
+                                    raise
                         except httpx.ConnectError as e:
                             # Dead SSH forward (tunnel gone after master
                             # restart). Invalidate immediately so the next
                             # request re-opens instead of hitting a dead port.
                             await client.aclose()
                             client = None
+                            if slot is not None:
+                                await slot.done("not delivered (ConnectError)")
                             invalidated = await _register_forward_failure(
                                 registry, fwd, immediate=True)
                             if invalidated:
@@ -389,6 +734,7 @@ async def proxy_with_coldstart_sse(
                                     fwd.served_name, fwd.local_port, e,
                                 )
                             if scanner is not None:
+                                scanner.forwarded = False
                                 scanner.finish(502)
                             yield _sse_error(
                                 f"upstream connect failed: {e}",
@@ -398,7 +744,10 @@ async def proxy_with_coldstart_sse(
                         except httpx.ConnectTimeout as e:
                             await client.aclose()
                             client = None
+                            if slot is not None:
+                                await slot.done("not delivered (ConnectTimeout)")
                             if scanner is not None:
+                                scanner.forwarded = False
                                 scanner.finish(504)
                             await _register_forward_failure(registry, fwd, immediate=False)
                             yield _sse_error(
@@ -409,6 +758,9 @@ async def proxy_with_coldstart_sse(
                         except Exception as e:
                             await client.aclose()
                             client = None
+                            if slot is not None:
+                                await (slot.done("not delivered (PoolTimeout)") if isinstance(e, httpx.PoolTimeout)
+                                       else slot.lost(f"upstream failed before answering: {type(e).__name__}"))
                             if scanner is not None:
                                 scanner.finish(502)
                             invalidated = await _register_forward_failure(
@@ -424,6 +776,46 @@ async def proxy_with_coldstart_sse(
                                 f"upstream error: {e}",
                                 "upstream_error",
                             )
+                            return
+                        if slot is not None:
+                            # B2.1: the pump owns the response, the client and the in-flight
+                            # count; this generator only relays what it reads.
+                            status = upstream_resp.status_code
+                            pump = _SlotPump(upstream_resp, client, fwd, registry, slot, registry.inflight_end)
+                            upstream_resp, client = None, None
+                            tail = _StreamTail()
+                            failure = None
+                            try:
+                                while True:
+                                    item = await pump.q.get()
+                                    if item is _PUMP_END:
+                                        break
+                                    if isinstance(item, Exception):
+                                        failure = item
+                                        break
+                                    tail.feed(item)
+                                    if scanner is not None:
+                                        scanner.feed(item)
+                                    yield item
+                            except (asyncio.CancelledError, GeneratorExit):
+                                pump.client_left()
+                                if tail.done and scanner is not None:
+                                    scanner.finish(status)
+                                raise
+                            if failure is not None:
+                                log.warning("coldstart: upstream stream for %s failed mid-response: %s",
+                                            fwd.served_name, failure)
+                                if scanner is not None:
+                                    scanner.finish(502)
+                                if await _register_forward_failure(registry, fwd, immediate=False):
+                                    log.warning("coldstart: invalidated wedged forward for %s (port %d) mid-stream",
+                                                fwd.served_name, fwd.local_port)
+                                yield _sse_error(f"upstream stream failed: {failure}", "upstream_stream_error")
+                                return
+                            if status < 400:
+                                fwd.consecutive_failures = 0
+                            if scanner is not None:
+                                scanner.finish(status)
                             return
                         tail = _StreamTail()
                         try:
@@ -464,7 +856,8 @@ async def proxy_with_coldstart_sse(
                         return
                     elif phase == "timeout":
                         yield _sse_error(
-                            f"worker did not boot within {cfg.cold_start_max_seconds}s",
+                            f"worker did not boot within "
+                            f"{registry.cold_start_seconds(spec.served_name, group.name if group else None)}s",
                             "cold_start_timeout",
                         )
                         return
@@ -475,6 +868,9 @@ async def proxy_with_coldstart_sse(
                     await upstream_resp.aclose()
                 if client is not None:
                     await client.aclose()
+                # B2.1: a boot that failed, timed out or lost its client never dispatched
+                if slot is not None and slot.state == "reserved":
+                    slot.svc.spawn(slot.done("never dispatched"))
                 # Client disconnects mid-stream: bill what was generated so
                 # far (finish() is idempotent — no-op if already finished).
                 if scanner is not None:
@@ -490,6 +886,8 @@ async def proxy_with_coldstart_sse(
         # A generator that never started claimed nothing but still owes a usage row.
         if scanner is not None:
             scanner.finish(499)
+        if slot is not None and slot.state == "reserved":
+            slot.svc.spawn(slot.done("never dispatched"))
 
     return _GuardedStreamingResponse(
         gen(),

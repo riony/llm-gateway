@@ -62,7 +62,7 @@ scratch, dominating cold boot time for large MoE models.
 SGLang stores DeepGEMM compiled kernels at the path specified by
 `SGLANG_DG_CACHE_DIR`, which defaults to `~/.cache/deep_gemm`. The production
 `sglang.sh` already set `HOME`, `XDG_CACHE_HOME`, `TRITON_CACHE_DIR`, and
-`TORCHINDUCTOR_CACHE_DIR` to shared paths on `projects_vol` (shared NFS across
+`TORCHINDUCTOR_CACHE_DIR` to shared paths on `SHARED_STORAGE` (shared NFS across
 all compute nodes) — but never set `SGLANG_DG_CACHE_DIR`. This meant DeepGEMM
 wrote its kernels to a container-internal default path, not on shared storage.
 
@@ -99,11 +99,11 @@ DSV4 Flash FP8 (TP=4, 4×H200):
 ## Pre-Compilation Commands
 
 Each model+TP combination needs one `sglang.compile_deep_gemm` run. The compiled
-cache is stored on shared `projects_vol` and reused by all future boots on any node.
+cache is stored on shared `SHARED_STORAGE` and reused by all future boots on any node.
 
 | Model | TP | PP | Command | Status |
 |---|---:|---:|---|---|
-| DSV4 Flash FP8 | 4 | 1 | `python3 -m sglang.compile_deep_gemm --model /MODEL_STORE/llm-models/deepseek-v4-flash-fp8 --tp 4 --trust-remote-code` | ✅ Done (job 36917, 3.6 MB, 66 kernels) |
+| DSV4 Flash FP8 | 4 | 1 | `python3 -m sglang.compile_deep_gemm --model /SCRATCH_STORE/llm-models/deepseek-v4-flash-fp8 --tp 4 --trust-remote-code` | ✅ Done (job 36917, 3.6 MB, 66 kernels) |
 | GLM-5.2 FP8 | 8 | 1 | Already cached from running production job | ✅ Done (7.7 MB, 156 kernels) |
 | DSV4 Pro FP4 | 8 | 1 | Partial cache (112 kernels). compile_deep_gemm CANNOT complete: Triton hidden size mismatch at TP=8 without flashinfer_mxfp4. Boot benchmark proved existing cache is sufficient (5 shapes, 11s JIT). | ⚠️ Sufficient |
 | DSV4 Pro FP8 | 8 | 2 | Not compilable: same Triton assertion. PP=2 serving reads same TP=8 cache. | ❌ Blocked |
@@ -144,7 +144,7 @@ For each model, measure boot time with and without shared cache:
 | Cache corruption (NFS write race) | Low | Very low | DeepGEMM recompiles from scratch (same as today) | SGLang falls back to JIT automatically — no crash, just slow boot |
 | Cache dir not writable on some node | Low | Low | DeepGEMM recompiles on that node | `_pick_cache_root` falls back to `/tmp` (node-local) |
 | Wrong cache used (config mismatch) | Low | Medium | DeepGEMM recompiles (cache miss, slow boot, no crash) | Cache keys are content-hashed — mismatch = miss, not corruption |
-| projects_vol fills up | Medium | Low | New compilations fail, boots revert to JIT | Monitor: `du -sh /SHARED_STORAGE/.../.cache/llm-gateway/` — each model adds ~3-10 MB |
+| SHARED_STORAGE fills up | Medium | Low | New compilations fail, boots revert to JIT | Monitor: `du -sh /SHARED_STORAGE/.../.cache/llm-gateway/` — each model adds ~3-10 MB |
 | GLM-5.2 walltime replacement fails | High | Very low | Service interruption | Rollback: `git revert e2e6175`, auto-pull syncs in 5 min |
 | SGLang version upgrade invalidates cache | Low | Medium | All caches rebuilt on next boot (one-time) | Re-run `sglang.compile_deep_gemm` after SGLang upgrade |
 

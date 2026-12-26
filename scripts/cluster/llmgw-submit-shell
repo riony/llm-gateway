@@ -1,0 +1,429 @@
+#!/usr/bin/python3
+"""llmgw-submit-shell --group <group>   -- the forced command of a group's gateway key.
+
+v0.4.0 (docs/PLAN_admission_control_and_submit_identity.md, 3a.3). Installed in the
+group account's ~/.ssh/authorized_keys as
+
+  restrict,command="/usr/local/llm-gateway/scripts/cluster/llmgw-submit-shell --group G" ssh-ed25519 ... llm-gateway/G
+
+so EVERY session made with that key runs this program, whatever the client asked for.
+The client's request arrives in SSH_ORIGINAL_COMMAND; it is split as argv (never
+evaluated by a shell) and only these are accepted:
+
+  whoami                              account, group and key id this key is bound to
+  submit MODEL --claim ID --submitted-by ID --secret-fp FP [--walltime HH:MM:SS]
+         [--hosts NODE] [--no-split]   qsub one single-node worker for MODEL (a name in the binding;
+                                       never the 2 x 4 split), only when FP names this account's
+                                       CURRENT registration secret (the caller's copy is current)
+  qdel [--force] JOBID                 only a job of THIS account submitted by the
+  qstat JOBID                          gateway for THIS group (PBS record checked)
+  registration-secret [--rotate]       print this group's worker registration secret
+                                       (created 0600 in the state dir on first use; --rotate
+                                       is refused while the group has unfinished jobs)
+
+The binding -- group, account, project, queue, model list, walltime cap, idle minutes,
+key id -- is read from <tree>/etc/groups/<group>.json, published by the gateway's own
+account. Nothing the client sends can change it. The program refuses to run when the
+account could modify anything it trusts (this file, the binding, the tree, the model
+TOML, the launcher), when it runs as another account than the binding names, or when
+the state dir (~/.llm-gateway) is not private. Every call is logged.
+Python 3.9 compatible (the cluster1 head's /usr/bin/python3).
+"""
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import pwd
+import re
+import secrets
+import shlex
+import stat
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+TREE = os.path.realpath(os.path.join(HERE, "..", ".."))
+ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+GROUP_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+JOBID_RE = re.compile(r"^[0-9]{1,10}$")
+WALLTIME_RE = re.compile(r"^([0-9]{1,4}):([0-9]{2}):([0-9]{2})$")
+NODE_RE = re.compile(r"^node[0-9]{2}$")
+FP_RE = re.compile(r"^[0-9a-f]{16}$")
+
+
+class Refused(Exception):
+    pass
+
+
+_LOG_TO_SYSLOG = True
+
+
+def log(msg: str) -> None:
+    line = f"llmgw-submit-shell: {msg}"
+    if _LOG_TO_SYSLOG:
+        try:
+            import syslog
+            syslog.openlog("llmgw-submit-shell", syslog.LOG_PID, syslog.LOG_AUTH)
+            syslog.syslog(syslog.LOG_NOTICE, msg)
+            return
+        except Exception:
+            pass
+    sys.stderr.write(line + "\n")
+
+
+def _seconds(walltime: str) -> int:
+    m = WALLTIME_RE.match(walltime or "")
+    if not m:
+        raise Refused(f"bad walltime {walltime!r}")
+    return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+
+
+def _not_writable(path: str, what: str) -> None:
+    """The account must not be able to change (or replace) anything this program trusts."""
+    if not os.path.exists(path):
+        raise Refused(f"{what} missing: {path}")
+    if os.access(path, os.W_OK):
+        raise Refused(f"{what} is writable by this account ({path}); the tree must be read-only to it")
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode):
+        raise Refused(f"{what} is a symlink ({path})")
+
+
+def _check_tree(binding_path: str) -> None:
+    for d in (os.path.dirname(TREE), TREE, os.path.join(TREE, "scripts"), HERE,
+              os.path.join(TREE, "etc"), os.path.dirname(binding_path),
+              os.path.join(TREE, "models"), os.path.join(TREE, "pbs"),
+              os.path.join(TREE, "pbs", "_backends")):
+        _not_writable(d, "directory")
+    for f in (os.path.realpath(__file__), binding_path, os.path.join(TREE, "scripts", "worker_submit.sh"),
+              os.path.join(TREE, "pbs", "worker.pbs")):
+        _not_writable(f, "file")
+    bdir = os.path.join(TREE, "pbs", "_backends")
+    for name in sorted(os.listdir(bdir)):
+        _not_writable(os.path.join(bdir, name), "backend launcher")
+
+
+def _load_binding(group: str) -> dict:
+    if not GROUP_RE.match(group or ""):
+        raise Refused("bad --group")
+    path = os.path.join(TREE, "etc", "groups", f"{group}.json")
+    _check_tree(path)
+    with open(path) as fh:
+        b = json.load(fh)
+    if b.get("group") != group:
+        raise Refused("binding does not name this group")
+    for k in ("account", "project", "queue", "models", "walltime_max", "idle_minutes", "key_id"):
+        if k not in b:
+            raise Refused(f"binding lacks {k}")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    if me != b["account"]:
+        raise Refused(f"running as {me}, binding names {b['account']}")
+    b["_path"] = path
+    return b
+
+
+def _state_dir(b: dict) -> str:
+    # Default ~/.llm-gateway of the passwd home (never $HOME). A binding may name another
+    # directory (it is in the read-only tree, so the account cannot change it).
+    sd = b.get("state_dir") or os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".llm-gateway")
+    if not os.path.isdir(sd) or os.path.islink(sd):
+        raise Refused(f"state dir {sd} missing: create it with mode 0700")
+    st = os.stat(sd)
+    if st.st_uid != os.getuid() or stat.S_IMODE(st.st_mode) & 0o077:
+        raise Refused(f"state dir {sd} must be owned by {b['account']} with mode 0700")
+    for sub in ("state/workers", "logs/pbs", "logs/workers"):
+        os.makedirs(os.path.join(sd, sub), mode=0o700, exist_ok=True)
+    return sd
+
+
+@contextlib.contextmanager
+def _secret_lock(sd: str, wait: float):
+    """Serializes submit and registration-secret rotation for this account (review of
+    97a2974, finding 3): a submit reads the secret, derives its worker key and qsubs under
+    the lock, so no job can be submitted with a secret a concurrent rotation replaces."""
+    fd = os.open(os.path.join(sd, "state", "secret.lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise Refused("another submit or a registration secret rotation is in progress; retry")
+                time.sleep(0.1)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _fingerprint(secret: str) -> str:
+    """Names WHICH secret a copy holds without revealing it (identity.secret_fingerprint)."""
+    return hmac.new(secret.encode(), b"llmgw-secret-fingerprint", hashlib.sha256).hexdigest()[:16]
+
+
+def _pbs(b: dict, *args: str, timeout: int = 60) -> subprocess.CompletedProcess:
+    pbs_bin = b.get("pbs_bin") or "/opt/pbs/bin"
+    return subprocess.run([os.path.join(pbs_bin, args[0]), *args[1:]], capture_output=True, text=True,
+                          timeout=timeout, env=_clean_env(b))
+
+
+def _clean_env(b: dict, extra: dict | None = None) -> dict:
+    pw = pwd.getpwuid(os.getuid())
+    env = {"PATH": f"{b.get('pbs_bin') or '/opt/pbs/bin'}:/usr/bin:/bin", "HOME": pw.pw_dir,
+           "USER": pw.pw_name, "LOGNAME": pw.pw_name, "LANG": "C"}
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _own_gateway_job(b: dict, jobid: str) -> dict:
+    """The job's PBS record, if it belongs to this account AND was submitted by the
+    gateway for this group. Anything else -> Refused."""
+    if not JOBID_RE.match(jobid or ""):
+        raise Refused("bad job id")
+    p = _pbs(b, "qstat", "-x", "-f", "-F", "json", jobid, timeout=30)
+    try:
+        jobs = (json.loads(p.stdout or "{}").get("Jobs") or {})
+    except ValueError:
+        raise Refused(f"job {jobid}: unreadable PBS record")
+    for k, j in jobs.items():
+        if k.split(".")[0] != jobid:
+            continue
+        owner = str(j.get("Job_Owner") or "").split("@")[0]
+        vl = j.get("Variable_List") if isinstance(j.get("Variable_List"), dict) else {}
+        if owner != b["account"]:
+            raise Refused(f"job {jobid} is owned by {owner!r}, not {b['account']}")
+        if vl.get("LLMGW_GROUP") != b["group"] or not vl.get("LLMGW_SUBMITTED_BY"):
+            raise Refused(f"job {jobid} is not a gateway job of group {b['group']}")
+        return j
+    raise Refused(f"job {jobid} unknown to PBS")
+
+
+def _parse_flags(args: list, spec: dict) -> dict:
+    """spec: flag -> True (takes a value) / False (switch). Each flag at most once."""
+    out, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        if a not in spec:
+            raise Refused(f"unknown argument {a!r}")
+        if a in out:
+            raise Refused(f"{a} given twice")
+        if spec[a]:
+            if i + 1 >= len(args):
+                raise Refused(f"{a} needs a value")
+            out[a] = args[i + 1]
+            i += 2
+        else:
+            out[a] = True
+            i += 1
+    return out
+
+
+def cmd_submit(b: dict, args: list) -> int:
+    if not args:
+        raise Refused("submit needs a model")
+    model, flags = args[0], _parse_flags(args[1:], {"--claim": True, "--submitted-by": True, "--walltime": True,
+                                                     "--hosts": True, "--no-split": False, "--secret-fp": True})
+    if not MODEL_RE.match(model) or model not in b["models"]:
+        raise Refused(f"model {model!r} is not in this group's binding")
+    for req in ("--claim", "--submitted-by"):
+        if not ID_RE.match(str(flags.get(req, ""))):
+            raise Refused(f"{req} missing or malformed")
+    if not FP_RE.match(str(flags.get("--secret-fp", ""))):
+        raise Refused("--secret-fp missing or malformed")
+    models_dir = os.path.realpath(os.path.join(TREE, "models"))
+    toml = os.path.realpath(os.path.join(models_dir, model + ".toml"))
+    if not toml.startswith(models_dir + os.sep) or not os.path.isfile(toml):
+        raise Refused(f"model file for {model!r} escapes the tree or is missing")
+    _not_writable(toml, "model TOML")
+    cap = _seconds(b["walltime_max"]) if b.get("walltime_max") else None
+    walltime = flags.get("--walltime") or b.get("walltime_max") or ""
+    if walltime:
+        if cap is not None and _seconds(walltime) > cap:
+            raise Refused(f"walltime {walltime} exceeds this group's cap {b['walltime_max']}")
+    if "--hosts" in flags and not NODE_RE.match(flags["--hosts"]):
+        raise Refused("bad --hosts")
+    sd = _state_dir(b)
+    with _secret_lock(sd, 15.0):
+        return _submit_locked(b, model, flags, sd, toml, walltime)
+
+
+def _submit_locked(b: dict, model: str, flags: dict, sd: str, toml: str, walltime: str) -> int:
+    # The worker enforces a per-job API key, HMAC(registration secret, claim): the gateway
+    # derives the same key from its copy of the secret, so a server on the registered port
+    # that does not enforce exactly it (another tenant's) can never pass confirmation. The
+    # caller proves its copy is the CURRENT secret (fingerprint) before anything is
+    # submitted: a stale copy would derive another key and lock the job out.
+    secret_path = os.path.join(sd, "registration.secret")
+    try:
+        with open(secret_path) as fh:
+            secret = fh.read().strip()
+    except OSError:
+        raise Refused("no registration secret yet: run `gateway-admin keys enroll` first")
+    if not secret or not hmac.compare_digest(flags["--secret-fp"], _fingerprint(secret)):
+        raise Refused(f"the caller's copy of {b['group']}'s registration secret is not the current one: "
+                      f"run `gateway-admin keys enroll --group {b['group']}` on that gateway")
+    wkey = hmac.new(secret.encode(), b"llmgw-worker:" + flags["--claim"].encode(), hashlib.sha256).hexdigest()
+    kdir = os.path.join(sd, "state", "workers")
+    key_file = os.path.join(kdir, flags["--claim"] + ".key")
+    hdr_file = os.path.join(kdir, flags["--claim"] + ".hdr")
+    for path, text in ((key_file, wkey + "\n"), (hdr_file, f"Authorization: Bearer {wkey}\n")):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+    idle = 0 if model in (b.get("perpetual") or []) else int(b["idle_minutes"])
+    env = {"LLM_GATEWAY_HOME": TREE, "REGISTRY_DIR": os.path.join(sd, "state", "workers"),
+           "LLMGW_LOG_DIR": os.path.join(sd, "logs"), "LLMGW_SUBMITTED_BY": flags["--submitted-by"],
+           "LLMGW_GROUP": b["group"], "LLMGW_CLAIM": flags["--claim"], "LLMGW_KEY_ID": b["key_id"],
+           "LLMGW_WORKER_KEY_FILE": key_file, "LLMGW_WORKER_HDR_FILE": hdr_file}
+    if b.get("registration_url"):
+        env.update(LLMGW_REG_URL=b["registration_url"], LLMGW_REG_SECRET_FILE=secret_path)
+    cmd = ["bash", os.path.join(TREE, "scripts", "worker_submit.sh"), toml,
+           "--project", b["project"], "--queue", b["queue"], "--group", b["group"], "--idle-minutes", str(idle)]
+    if walltime:
+        cmd += ["--walltime", walltime]
+    if "--hosts" in flags:
+        cmd += ["--hosts", flags["--hosts"]]
+    cmd.append("--no-split")       # identity jobs are single-node: never the 2 x 4 split fallback
+    p = subprocess.run(cmd, capture_output=True, text=True, timeout=120, cwd=sd, env=_clean_env(b, env))
+    sys.stderr.write(p.stderr)
+    sys.stdout.write(p.stdout)
+    jid = (p.stdout.strip().splitlines() or [""])[-1]
+    log(f"group={b['group']} account={b['account']} submit model={model} claim={flags['--claim']} "
+        f"rc={p.returncode} job={jid[:40]}")
+    return p.returncode
+
+
+def cmd_qdel(b: dict, args: list) -> int:
+    force = False
+    if args and args[0] == "--force":
+        force, args = True, args[1:]
+    if len(args) != 1:
+        raise Refused("qdel takes [--force] JOBID")
+    jobid = args[0]
+    _own_gateway_job(b, jobid)
+    p = _pbs(b, "qdel", *(["-W", "force"] if force else []), jobid, timeout=30)
+    out = (p.stdout + p.stderr).strip()
+    sys.stdout.write(f"{out}\n__RC__={p.returncode}\n")
+    log(f"group={b['group']} account={b['account']} qdel{' --force' if force else ''} job={jobid} rc={p.returncode}")
+    return 0
+
+
+def cmd_qstat(b: dict, args: list) -> int:
+    if len(args) != 1:
+        raise Refused("qstat takes JOBID")
+    j = _own_gateway_job(b, args[0])
+    sys.stdout.write(json.dumps({"Jobs": {args[0]: j}}) + "\n")
+    return 0
+
+
+def _unfinished_group_jobs(b: dict) -> list:
+    """This account's jobs of THIS group that PBS has not finished. Fails closed: a job
+    whose record cannot be read counts as unfinished."""
+    p = _pbs(b, "qselect", "-u", b["account"], timeout=30)
+    if p.returncode != 0:
+        raise Refused(f"cannot list this account's jobs (qselect rc={p.returncode})")
+    out = []
+    for jid in (p.stdout or "").split():
+        short = jid.split(".")[0]
+        if not JOBID_RE.match(short):
+            raise Refused(f"unexpected job id {jid[:40]!r} from qselect")
+        # every listed job must be VERIFIED from its own record (review of 97a2974, finding
+        # 2): a failed qstat or a reply without that job is not evidence it is finished
+        q = _pbs(b, "qstat", "-x", "-f", "-F", "json", jid, timeout=30)
+        if q.returncode != 0:
+            raise Refused(f"job {short}: qstat rc={q.returncode}; cannot verify it")
+        try:
+            jobs = json.loads(q.stdout or "")["Jobs"] or {}
+        except (ValueError, KeyError, TypeError):
+            raise Refused(f"job {short}: unreadable PBS record")
+        recs = [j for k, j in jobs.items() if str(k).split(".")[0] == short and isinstance(j, dict)]
+        if len(recs) != 1:
+            raise Refused(f"job {short}: no PBS record; cannot verify it")
+        vl = recs[0].get("Variable_List") if isinstance(recs[0].get("Variable_List"), dict) else {}
+        if vl.get("LLMGW_GROUP") == b["group"] and recs[0].get("job_state") != "F":
+            out.append(short)
+    return out
+
+
+def cmd_registration_secret(b: dict, args: list) -> int:
+    flags = _parse_flags(args, {"--rotate": False})
+    sd = _state_dir(b)
+    path = os.path.join(sd, "registration.secret")
+    if flags.get("--rotate") or not os.path.isfile(path):
+        with _secret_lock(sd, 150.0):            # no submit between the job check and the swap
+            if flags.get("--rotate") and os.path.isfile(path):
+                # a running job's worker key is HMAC(this secret, claim): the gateway derives it
+                # from ITS copy of the secret, so a rotation under a running job would lock it out
+                busy = _unfinished_group_jobs(b)
+                if busy:
+                    raise Refused(f"{len(busy)} unfinished job(s) of group {b['group']} ({', '.join(busy[:5])}) "
+                                  "derive their worker keys from the current secret; rotate after they end")
+            if flags.get("--rotate") or not os.path.isfile(path):
+                tmp = path + ".new"
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(secrets.token_urlsafe(32) + "\n")
+                os.replace(tmp, path)
+                log(f"group={b['group']} account={b['account']} registration secret "
+                    f"{'rotated' if flags else 'created'}")
+    st = os.stat(path)
+    if stat.S_IMODE(st.st_mode) & 0o077 or st.st_uid != os.getuid():
+        raise Refused("registration secret must be owned by this account with mode 0600")
+    with open(path) as fh:
+        sys.stdout.write(fh.read().strip() + "\n")
+    log(f"group={b['group']} account={b['account']} registration secret read")
+    return 0
+
+
+def cmd_whoami(b: dict, args: list) -> int:
+    if args:
+        raise Refused("whoami takes no arguments")
+    sys.stdout.write(f"{b['account']} {b['group']} {b['key_id']}\n")
+    return 0
+
+
+COMMANDS = {"submit": cmd_submit, "qdel": cmd_qdel, "qstat": cmd_qstat,
+            "registration-secret": cmd_registration_secret, "whoami": cmd_whoami}
+
+
+def main(argv: list) -> int:
+    global _LOG_TO_SYSLOG
+    if len(argv) != 3 or argv[1] != "--group":
+        sys.stderr.write("usage: llmgw-submit-shell --group <group> (as an authorized_keys forced command)\n")
+        return 2
+    group = argv[2]
+    try:
+        b = _load_binding(group)
+        _LOG_TO_SYSLOG = b.get("log", "syslog") == "syslog"
+        raw = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+        if not raw.strip():
+            raise Refused("no command (interactive sessions are not allowed)")
+        try:
+            words = shlex.split(raw)
+        except ValueError:
+            raise Refused("unparseable command")
+        if not words or words[0] not in COMMANDS:
+            raise Refused(f"command {words[0] if words else ''!r} not allowed")
+        if "=" in words[0]:
+            raise Refused("environment assignments are not allowed")
+        return COMMANDS[words[0]](b, words[1:])
+    except Refused as e:
+        log(f"group={group} REFUSED: {e} (command: {os.environ.get('SSH_ORIGINAL_COMMAND', '')[:200]!r})")
+        sys.stderr.write(f"llmgw-submit-shell: refused: {e}\n")
+        return 1
+    except subprocess.TimeoutExpired as e:
+        log(f"group={group} TIMEOUT: {e}")
+        sys.stderr.write("llmgw-submit-shell: timed out\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

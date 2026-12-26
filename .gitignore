@@ -100,7 +100,6 @@ staging/
 *.p7b
 credentials*
 *.crt
-.hermes/
 .datasets/
 jobs/
 experiments/

@@ -23,6 +23,7 @@ for dev; not what production wants.
 | `passive` | `false` | If true, refuse to qsub new workers (returns 503). Only routes to workers already in the registry. Used on the HA secondary. |
 | `cold_start_max_seconds` | `1500` | How long to wait for a worker to become ready before timing out (504 / SSE `timeout` phase). 25 min covers worst-case cold loads. |
 | `audio_max_upload_mb` | `200` | Largest multipart upload `POST /v1/audio/transcriptions` accepts (413 above it). Held in memory per request; the MERaLiON sidecar's own cap is 512 MB. (v0.3.39) |
+| `portal_sessions_db` | `""` (= `~/.config/llm-gateway/portal-sessions.db`) | v0.4.2. Where the read-only `/portal` keeps its browser sessions (SQLite, 0600). The environment variable `LLMGW_PORTAL_SESSIONS_DB` is the fallback (the test suite uses it); the file is host-local and never synced. | Sessions are per gateway: after a failover users sign in again. |
 | `admission_control` | `warn` | v0.3.40. Before a cold-boot submit: is the project under its GPU cap, is there a free node in the queue with the job's shape, and is the group's `max_workers_per_model` respected? `warn` logs what would be refused (`/health.admission.would_refuse`); `enforce` refuses with 503 and creates no job; `off` skips the checks. | v0.3.41: pre-walltime replacement successors are exempt from the ceiling (their predecessor is still live by design); the capacity check still applies to them. `/health.duplicates` counts ready workers only.
 | `peer_health_urls` | `[]` | v0.3.44. `/health` URLs of the OTHER gateways (e.g. `["https://<standby-host>:8443/health"]` on GATEWAY_HOST). Before a worker replacement qdels the predecessor it waits for their `routing.inflight` on that job to reach zero (after one registry refresh + 5 s, so they have seen the replace marker); an unreachable peer holds the drain until `drain_timeout_seconds`. `[failover] peer_health_url` is added automatically. Boot-only (`[gateway]`): needs a hand-over. |
 | `boot_start_deadline_seconds` | `300` | v0.3.40. A submitted worker still queued after this long is `qdel`'d and the boot fails (503 with PBS's comment): the caller has timed out anyway. 0 disables. |
@@ -221,6 +222,15 @@ shell:
 |---|---|---|
 | `idle_timeout_minutes` | `20` | After this many minutes with no traffic (per the worker's own metric-based check), the worker self-shuts. |
 | `served_model_name` | required | The string clients use in the `"model": "..."` field of OpenAI requests. The gateway's `cfg.models` dict maps this name to the ModelSpec. |
+| `cold_start_max_seconds` | gateway-wide | v0.5.14. This model's readiness deadline (60..86400): request-path boot waits, replacement boot waits, submit claim and lease TTLs. |
+| `replacement_lead_seconds` | gateway-wide | v0.5.14. This model's pre-walltime renewal lead (60..604800), also used by routing to avoid a worker about to be renewed. A gateway-wide value of 0 still disables renewal everywhere. |
+| `verification_timeout_seconds` | `[replacement_verification]` | v0.5.14. This model's verification suite bound (10..600). |
+| `verification_approval_seconds` | `[replacement_verification]` | v0.5.14. This model's manual approval window (10..1800). |
+
+The four timing keys never apply to course-101: not for the course-101 group, and not for any model
+the course-101 group offers, whatever the model TOML says (`/health` `model_timing` lists both the
+applied overrides and any ignored ones). An out-of-range value makes the TOML invalid, and the
+gateway keeps the previously loaded version of that model.
 
 If multiple TOMLs share a `served_model_name`, last-loaded wins
 (file-system iteration order — `sorted(models_dir.glob("*.toml"))`).

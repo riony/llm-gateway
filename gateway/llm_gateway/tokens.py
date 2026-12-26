@@ -134,6 +134,7 @@ class TokenStore:
         self._bad_logged: tuple | None = None
         self._lock = threading.Lock()
         self.pg = None          # Phase 1 mirror (PgWriter); set by the gateway, absent in the CLI
+        self.last_purge_kept_not_durable: list[str] = []
         # Ensure parent dir exists; create an empty 0600 store only if the file is absent.
         self.path.parent.mkdir(parents=True, exist_ok=True)
         if not self.path.exists():
@@ -147,11 +148,26 @@ class TokenStore:
         return Path(str(self.path) + ".lock")
 
     @contextlib.contextmanager
-    def _file_lock(self):
-        """Exclusive advisory lock shared by every process using this store."""
+    def _file_lock(self, timeout: Optional[float] = None):
+        """Exclusive advisory lock shared by every process using this store.
+
+        timeout=None blocks (every existing caller). A number retries a non-blocking
+        acquisition every 50 ms and raises TimeoutError at the deadline, so a caller
+        running in a worker thread never waits unboundedly (token-sync repair, N1)."""
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if timeout is None:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            else:
+                deadline = time.monotonic() + timeout
+                while True:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"tokens lock {self.lock_path} busy for {timeout:.0f} s")
+                        time.sleep(0.05)
             yield
         finally:
             try:
@@ -160,13 +176,13 @@ class TokenStore:
                 os.close(fd)
 
     @contextlib.contextmanager
-    def _mutation(self):
+    def _mutation(self, timeout: Optional[float] = None):
         """Cross-process file lock, THEN the thread lock, then a forced re-read.
         v0.3.47: the file lock is taken first, so waiting for another process never holds
         the thread lock that every token verification needs.
         Refuses when the current file cannot be read: writing the last good copy
         over it could resurrect revoked tokens or drop issued ones."""
-        with self._file_lock(), self._lock:
+        with self._file_lock(timeout), self._lock:
             self._load_locked(force=True)
             if self._bad_fingerprint is not None or not self._loaded_ok:
                 raise RuntimeError(f"tokens file {self.path} is missing or unreadable; refusing to "
@@ -234,7 +250,7 @@ class TokenStore:
         self._bad_fingerprint = None
         self._bad_logged = None
 
-    def _write_locked(self) -> None:
+    def _write_locked(self, mirror: bool = True) -> None:
         body = {"tokens": [asdict(r) for r in self._records]}
         fd, tmp = tempfile.mkstemp(dir=str(self.path.parent), prefix=f".{self.path.name}.", suffix=".tmp")
         try:
@@ -255,7 +271,8 @@ class TokenStore:
         self._bad_fingerprint = None
         self._bad_logged = None
         # Phase 1 mirror: writes are rare (issue/revoke/set_*), so re-upsert all.
-        if self.pg is not None:
+        # mirror=False: the token reconciler writes Postgres itself, in its own transaction.
+        if mirror and self.pg is not None:
             for r in self._records:
                 self.pg.upsert_token(r)
 
@@ -301,21 +318,42 @@ class TokenStore:
         """
         return Path(str(self.path) + ".audit")
 
-    def _audit(self, action: str, actor: str, **fields) -> None:
-        """Append one JSONL line to the audit trail. Never raises."""
+    def _audit(self, action: str, actor: str, *, mirror: bool = True, **fields) -> Optional[dict]:
+        """Append one JSONL line to the audit trail (flushed and fsynced). Never raises.
+
+        Token-sync repair (B5): every mutation calls this INSIDE its _mutation() block, so
+        holding the file lock freezes the audit trail too. mirror=False leaves Postgres to
+        the caller (the token reconciler). Returns the entry, or None if the append failed."""
         try:
             entry = {"ts": _iso_now(), "actor": actor, "action": action, **fields}
-            line = json.dumps(entry, sort_keys=True) + "\n"
-            with open(self.audit_path, "a", encoding="utf-8") as f:
-                f.write(line)
-            if self.pg is not None:          # Phase 1: append-only token_audit
-                self.pg.audit(entry)
-            try:
-                os.chmod(self.audit_path, 0o600)
-            except OSError:
-                pass
+            self._append_audit_line(entry)
         except Exception as e:
             log.warning("audit append failed (non-fatal): %s", e)
+            return None
+        if mirror and self.pg is not None:          # Phase 1: append-only token_audit
+            try:
+                self.pg.audit(entry)
+            except Exception as e:
+                log.warning("audit mirror enqueue failed (non-fatal): %s", type(e).__name__)
+        return entry
+
+    def _append_audit_line(self, entry: dict) -> None:
+        """Write one audit line, flush and fsync. RAISES on failure (the R5 reconcile tool
+        needs to know its provenance line is durable before it writes Postgres)."""
+        line = json.dumps(entry, sort_keys=True) + "\n"
+        fd = os.open(self.audit_path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as f:
+            f.write(line)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            os.chmod(self.audit_path, 0o600)
+        except OSError:
+            pass
+
+    def append_audit_strict(self, entry: dict) -> None:
+        """Public raising append for callers that already hold the file lock (R5)."""
+        self._append_audit_line(entry)
 
     def _actor(self, actor: Optional[str]) -> str:
         if actor:
@@ -342,10 +380,10 @@ class TokenStore:
         with self._mutation():
             self._records.append(rec)
             self._write_locked()
+            self._audit("issue", self._actor(actor), user=user, label=label,
+                        group=group, role=role, prefix=rec.prefix,
+                        allowed_models=rec.allowed_models)
         log.info("issued token user=%s label=%s prefix=%s", user, label, rec.prefix)
-        self._audit("issue", self._actor(actor), user=user, label=label,
-                    group=group, role=role, prefix=rec.prefix,
-                    allowed_models=rec.allowed_models)
         return token, rec
 
     def revoke(self, *, user: Optional[str] = None, prefix: Optional[str] = None,
@@ -376,53 +414,105 @@ class TokenStore:
                 revoked.append(r.prefix)
             if count:
                 self._write_locked()
+                self._audit("revoke", self._actor(actor), user=user or "",
+                            prefix=prefix or "", group=group or "", count=count, tokens=revoked)
         if count:
             log.info("revoked %d token(s) user=%r prefix=%r", count, user, prefix)
-            self._audit("revoke", self._actor(actor), user=user or "",
-                        prefix=prefix or "", group=group or "", count=count, tokens=revoked)
         return count
 
     def purge_revoked(self, *, older_than_days: Optional[int] = None,
-                      actor: Optional[str] = None) -> int:
+                      actor: Optional[str] = None,
+                      durable: Optional[set] = None) -> int:
         """Drop revoked entries from disk. With older_than_days set, only
         purges entries revoked > N days ago (keeps recent revocations for
         audit). Returns the number of records removed.
+
+        Token-sync repair (B4): `durable` is the set of (prefix, hash) pairs that Postgres
+        holds as revoked. When given, a record is purged only if it is a member, so the
+        file never drops the only durable copy of a revocation. Records kept for that
+        reason are named in the audit line. The CLI always passes it; None keeps the old
+        behaviour for library callers and tests.
         """
         from datetime import datetime, timezone, timedelta
         cutoff = None
         if older_than_days is not None:
             cutoff = datetime.now(timezone.utc) - timedelta(days=older_than_days)
         removed = 0
+        not_durable: list[str] = []
         with self._mutation():
             keep: list[TokenRecord] = []
             for r in self._records:
                 if r.revoked_at is None:
                     keep.append(r)
                     continue
-                if cutoff is None:
-                    removed += 1
+                if cutoff is not None:
+                    try:
+                        rt = datetime.fromisoformat(r.revoked_at)
+                    except ValueError:
+                        keep.append(r)
+                        continue
+                    if rt >= cutoff:
+                        keep.append(r)
+                        continue
+                if durable is not None and (r.prefix, r.hash) not in durable:
+                    keep.append(r)                   # due, but Postgres has no durable copy
+                    not_durable.append(r.prefix)
                     continue
-                try:
-                    rt = datetime.fromisoformat(r.revoked_at)
-                except ValueError:
-                    keep.append(r)
-                    continue
-                if rt < cutoff:
-                    removed += 1
-                else:
-                    keep.append(r)
+                removed += 1
             if removed:
                 self._records = keep
                 self._write_locked()
-        if removed:
-            self._audit("purge_revoked", self._actor(actor),
-                        older_than_days=older_than_days, removed=removed)
+                fields = {"older_than_days": older_than_days, "removed": removed}
+                if durable is not None:
+                    fields["kept_not_durable"] = not_durable
+                self._audit("purge_revoked", self._actor(actor), **fields)
+        self.last_purge_kept_not_durable = not_durable
         return removed
 
     def list_all(self) -> list[TokenRecord]:
         with self._lock:
             self._load_locked()
             return list(self._records)
+
+    # -------- token-sync repair (2026-11) ----------------------------------
+
+    def snapshot(self) -> tuple[list[TokenRecord], tuple]:
+        """A validated CURRENT read for the token reconciler (B7): forced reload; raises
+        RuntimeError if the file is missing or unreadable now, even when an earlier good
+        list is still cached (list_all() would return that cached list)."""
+        with self._lock:
+            self._load_locked(force=True)
+            if self._bad_fingerprint is not None or not self._loaded_ok:
+                raise RuntimeError("tokens file is missing or unreadable")
+            return [TokenRecord(**asdict(r)) for r in self._records], self._fingerprint
+
+    def reapply_revocation(self, prefix: str, expected_hash: str, revoked_at: str, *,
+                           actor: str = "reconciler", stop=None,
+                           lock_timeout: float = 5.0) -> tuple[bool, Optional[dict]]:
+        """Re-apply a revocation that Postgres holds but the file lost (a file restored
+        from an older copy). Only active -> revoked, only for the exact identity
+        (prefix AND hash, rechecked under the lock after a forced re-read), with
+        Postgres's own revoked_at so both stores agree. No mirror side effects: the
+        caller writes Postgres. `stop` (threading.Event) is checked after the lock is
+        taken, so a pass cancelled at shutdown never writes late (N1). Returns
+        (applied, audit_entry): (False, None) when nothing changed; the entry is None if
+        the audit append failed after the file was written. Raises TimeoutError when the
+        lock stays busy for lock_timeout seconds."""
+        if not prefix or not expected_hash or not revoked_at:
+            raise ValueError("reapply_revocation needs prefix, expected_hash and revoked_at")
+        with self._mutation(timeout=lock_timeout):
+            if stop is not None and stop.is_set():
+                return False, None
+            hits = [r for r in self._records if r.prefix == prefix]
+            if len(hits) != 1 or hits[0].hash != expected_hash or not hits[0].is_active():
+                return False, None
+            r = hits[0]
+            r.revoked_at = revoked_at
+            self._write_locked(mirror=False)
+            entry = self._audit("revoke_reapplied", actor, mirror=False, prefix=prefix,
+                                user=r.user, group=r.group, role=r.role, pg_revoked_at=revoked_at)
+        log.warning("token reconciler: re-applied the Postgres revocation of %s (file was active)", prefix)
+        return True, entry
 
     # -------- scoped queries (v3 — per-group / per-prefix) ----------------
 
@@ -472,10 +562,10 @@ class TokenStore:
                     f"token {prefix}… belongs to group {target.group!r}, not {group!r}")
             target.revoked_at = _iso_now()
             self._write_locked()
+            self._audit("revoke_scoped", self._actor(actor),
+                        prefix=prefix, group=group, user=target.user,
+                        role=target.role)
         log.info("revoked token prefix=%s group=%s", prefix, group)
-        self._audit("revoke_scoped", self._actor(actor),
-                    prefix=prefix, group=group, user=target.user,
-                    role=target.role)
         return True
 
     def set_group(self, prefix: str, new_group: str,
@@ -516,10 +606,10 @@ class TokenStore:
             old = r.group
             r.group = new_group
             self._write_locked()
+            self._audit("set_group", self._actor(actor),
+                        prefix=prefix, from_group=old, to_group=new_group,
+                        user=r.user, role=r.role)
         log.info("moved token prefix=%s %s -> %s", prefix, old, new_group)
-        self._audit("set_group", self._actor(actor),
-                    prefix=prefix, from_group=old, to_group=new_group,
-                    user=r.user, role=r.role)
         return (old, new_group)
 
     def set_allowed_models(self, prefix: str,
@@ -552,8 +642,8 @@ class TokenStore:
             old = list(r.allowed_models)
             r.allowed_models = new_list
             self._write_locked()
+            self._audit("set_allowed_models", self._actor(actor),
+                        prefix=prefix, from_models=old, to_models=new_list,
+                        user=r.user, role=r.role)
         log.info("set allowed_models prefix=%s %s -> %s", prefix, old, new_list)
-        self._audit("set_allowed_models", self._actor(actor),
-                    prefix=prefix, from_models=old, to_models=new_list,
-                    user=r.user, role=r.role)
         return new_list

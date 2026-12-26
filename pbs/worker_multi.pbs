@@ -208,6 +208,7 @@ d = {
     "walltime_seconds":     int(os.environ.get("WTSEC_I", "0") or 0),
     "group":                os.environ.get("WORKER_GROUP", "gateway-admin"),
     "reg_file":             os.path.basename(os.environ["REG_I"]),
+    "priority_scheduling":  os.environ.get("LLMGW_PRIORITY_SCHEDULING", "") == "1",   # v0.3.64
 }
 la = os.environ.get("LAST_I", "null")
 d["last_activity"] = None if la in ("null", "") else int(la)
@@ -223,13 +224,30 @@ PY
 # source=self). Same contract as worker.pbs: non-fatal; --no-alpn REQUIRED on the
 # compute-node -> gateway path (GOTCHAS #36); secret read from a 0600 file on the
 # NFS home, passed to the job only as a path. One POST per <jid>__<served>.json.
+# v0.4.0 (owner-approved 2026-10-16): the secret reaches curl through a private 0600
+# header file (-H @file), never its argv (/proc/<pid>/cmdline is readable by every user on
+# the node) and never this script's xtrace (set -x would print it into the job log); the
+# header is rewritten from the current secret before every POST. Same request otherwise.
+_reg_header_file() {
+    local secret
+    secret="$(cat "${LLMGW_REG_SECRET_FILE}" 2>/dev/null)" && [ -n "${secret}" ] || return 1
+    if [ -z "${REG_HDR:-}" ] || [ ! -f "${REG_HDR}" ]; then
+        REG_HDR="$(umask 077; mktemp "${TMPDIR:-/tmp}/llmgw-reg.XXXXXX")" || return 1
+    fi
+    (umask 077; printf 'Authorization: Bearer %s\n' "${secret}" > "${REG_HDR}")
+}
 self_register() {
-    local f="$1"
+    local f="$1" _xt=0
     [ -n "${LLMGW_REG_URL:-}" ] && [ -r "${LLMGW_REG_SECRET_FILE:-/nonexistent}" ] && [ -f "$f" ] || return 0
-    curl --no-alpn -sS -m 5 -o /dev/null -X POST \
-        -H "Authorization: Bearer $(cat "${LLMGW_REG_SECRET_FILE}")" \
-        -H "Content-Type: application/json" --data-binary @"$f" \
-        "${LLMGW_REG_URL}" 2>>"${VLLM_LOG:-/dev/null}" || true
+    case "$-" in *x*) _xt=1; set +x ;; esac
+    if _reg_header_file; then
+        curl --no-alpn -sS -m 5 -o /dev/null -X POST \
+            -H @"${REG_HDR}" \
+            -H "Content-Type: application/json" --data-binary @"$f" \
+            "${LLMGW_REG_URL}" 2>>"${VLLM_LOG:-/dev/null}" || true
+    fi
+    if [ "${_xt}" = "1" ]; then set -x; fi
+    return 0
 }
 remove_regs() { for i in $(seq 0 $((N-1))); do rm -f "${M_REG[$i]}"; done; }
 
@@ -251,6 +269,7 @@ on_exit() {
     done
     sleep 2
     remove_regs
+    rm -f "${REG_HDR:-}"
 }
 trap on_exit EXIT INT TERM
 

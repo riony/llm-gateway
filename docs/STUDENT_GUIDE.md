@@ -198,13 +198,13 @@ api_key="lgw_YOUR_TOKEN")` and use `client.messages.create(...)`.
 docker run -d -p 3000:8080 \
   -e OPENAI_API_BASE_URLS="https://<gateway-host>:8443/v1" \
   -e OPENAI_API_KEYS="lgw_YOUR_TOKEN" \
-  -v an internal client:/app/backend/data \
-  --name an internal client ghcr.io/an internal client/an internal client:main
+  -v open-webui:/app/backend/data \
+  --name open-webui ghcr.io/open-webui/open-webui:main
 ```
 
 Open `http://localhost:3000`, create a local account (first user becomes admin),
-and the models appear in the dropdown. Without Docker: `pip install an internal client`,
-`an internal client serve`, then set the connection in Admin Panel → Settings →
+and the models appear in the dropdown. Without Docker: `pip install open-webui`,
+`open-webui serve`, then set the connection in Admin Panel → Settings →
 Connections.
 
 **Jan** (desktop): install from [jan.ai](https://jan.ai) → Settings → Model

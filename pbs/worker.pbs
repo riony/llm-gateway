@@ -43,6 +43,17 @@ mkdir -p "${REGISTRY_DIR}"
 REG_FILE="${REGISTRY_DIR}/${PBS_JOBID%%.*}.json"
 REG_TMP="${REG_FILE}.tmp"
 
+# A private snapshot makes the digest apply to every TOML read in this launch.
+if [ -n "${LLMGW_VERIFY_OP:-}" ]; then
+    VERIFY_TOML="$(umask 077; mktemp /dev/shm/llmgw-verify-model.XXXXXX)"
+    cp "${MODEL_TOML}" "${VERIFY_TOML}"
+    actual_sha="$(sha256sum "${VERIFY_TOML}" | cut -d ' ' -f 1)"
+    [ "${actual_sha}" = "${LLMGW_VERIFY_MODEL_SHA256:-}" ] || { rm -f "${VERIFY_TOML}"; echo "verification model digest mismatch"; exit 1; }
+    MODEL_TOML="${VERIFY_TOML}"
+    export REGISTRY_DIR
+    trap 'rm -f "${VERIFY_TOML}"' EXIT
+fi
+
 # ============================ TOML reader ====================================
 # Section-aware. Handles inline TOML comments and quoted strings.
 #   key   = "value"            -> value
@@ -134,6 +145,9 @@ MAX_NUM_SEQS=$(toml_section_get backend_args max_num_seqs)
 MAX_RUNNING_REQUESTS=$(toml_section_get backend_args max_running_requests)
 ENABLE_KV_OFFLOAD=$(toml_section_get backend_args enable_kv_offload)
 KV_OFFLOAD_SIZE_GB=$(toml_section_get backend_args kv_offload_size_gb)
+# 2026-10-20 tuning axis 1: comma-separated CUDA-graph capture sizes -> vllm.sh
+# --compilation-config {"cudagraph_capture_sizes":[...]}.
+VLLM_CAPTURE_SIZES=$(toml_section_get backend_args cudagraph_capture_sizes)
 
 # Prometheus /metrics endpoint. SGLang ships it off by default; vLLM ships it
 # on. When true here the launcher passes --enable-metrics (SGLang) and the
@@ -210,6 +224,18 @@ if [ -z "${VLLM_SIF:-}" ]; then
     fi
 fi
 _validate "VLLM_SIF" "${VLLM_SIF}" '^/[A-Za-z0-9._/-]+$'
+# v0.4.0 (plan 3a.2): a job submitted as an identity group's account checks, on the
+# compute node and before anything else, that THIS account can read what the worker
+# needs -- the container, the weights -- and names the first path it cannot.
+if [ -n "${LLMGW_GROUP:-}" ]; then
+    for _p in "${VLLM_SIF}" "${WEIGHTS_DIR}"; do
+        [ -n "${_p}" ] || continue
+        if [ ! -r "${_p}" ] || { [ -d "${_p}" ] && [ ! -x "${_p}" ]; }; then
+            echo "ERROR: ACCESS CHECK FAILED for group ${LLMGW_GROUP} as $(id -un): cannot read ${_p}"; exit 1
+        fi
+    done
+    echo "[worker.pbs] access check OK for group ${LLMGW_GROUP} as $(id -un): ${VLLM_SIF} ${WEIGHTS_DIR}"
+fi
 
 # ============================ HF Token ======================================
 # Load HuggingFace token for downloading gated models (e.g. Flux.1, SD3.5).
@@ -299,6 +325,7 @@ export ENABLE_HICACHE HICACHE_RATIO HICACHE_IO_BACKEND
 export KV_CACHE_DTYPE ATTENTION_BACKEND
 export ENABLE_PREFIX_CACHING ENABLE_CHUNKED_PREFILL MAX_NUM_SEQS MAX_RUNNING_REQUESTS
 export ENABLE_KV_OFFLOAD KV_OFFLOAD_SIZE_GB
+export VLLM_CAPTURE_SIZES
 export ENABLE_METRICS ENABLE_MULTIMODAL CUSTOM_ARGS
 # Re-export sglang_env vars parsed above (names may not be known statically).
 # They reach the container via the APPTAINERENV_ prefix mechanism: for each
@@ -313,9 +340,13 @@ if [ -n "${SGLANG_ENV_RAW:-}" ]; then
         eval "export APPTAINERENV_${var}=\${${var}}"
     done <<< "$(echo "${SGLANG_ENV_RAW}" | tr ',' '\n')"
 fi
-export READY_TIMEOUT_S=1800       # 30 min boot ceiling for safety
-VLLM_LOG="${LLM_GATEWAY_HOME}/logs/workers/worker_${PBS_JOBID%%.*}.vllm.log"
+export READY_TIMEOUT_S="${READY_TIMEOUT_S:-1800}"   # 30 min default boot ceiling;
+# 2026-10-20: a model TOML can now raise it via sglang_env (e.g. the V4.1 vLLM
+# boot needs ~75 min cold: 55 min shared storage weights load + graphs + autotune).
+VLLM_LOG="${LLMGW_LOG_DIR:-${LLM_GATEWAY_HOME}/logs}/workers/worker_${PBS_JOBID%%.*}.vllm.log"
 mkdir -p "$(dirname "${VLLM_LOG}")"
+# v0.5.8: registration outcomes (self_register), in the job's own file -- see self_register.
+REG_LOG="$(dirname "${VLLM_LOG}")/worker_${PBS_JOBID%%.*}.register.log"
 
 # ============================ Registry (JSON via python3) ====================
 # We build JSON with python3's json module — emits proper escaping for any
@@ -323,9 +354,12 @@ mkdir -p "$(dirname "${VLLM_LOG}")"
 # the TOML reader unchanged).
 # PROBE MODE (v0.3.39): LLMGW_PROBE=1 makes this job invisible to the gateway — no registry
 # JSON, no self-registration — so a hand-run test of worker.pbs can never take live traffic
-# under a production served name (WTRACE did on 2026-09-13; docs/incidents/2026-09-13-*).
+# under a production served name (WTRACE did on 2026-09-13; the internal incident record of 2026-09-13).
+if [ -n "${LLMGW_VERIFY_OP:-}" ]; then
+    export LLMGW_VERIFY_HELPERS="${BACKEND_DIR}"
+fi
 write_registry() {
-    local state="$1" last_activity="${2:-null}"
+    local state="$1" last_activity="${2:-null}" kind="${3:-}"
     if [ "${LLMGW_PROBE:-0}" = "1" ]; then
         echo "[worker.pbs] PROBE MODE: not writing registry (state=${state})"
         return 0
@@ -349,14 +383,37 @@ d = {
     "walltime_seconds":     int(os.environ.get("WALLTIME_SECONDS", "0") or 0),
     "group":                os.environ.get("WORKER_GROUP", "gateway-admin"),
     "reg_file":             os.environ.get("REG_FILE_BASENAME", ""),
+    # v0.3.64: launched with --enable-priority-scheduling (the gateway sets the field
+    # on requests only for workers that say so here).
+    "priority_scheduling":  os.environ.get("LLMGW_PRIORITY_SCHEDULING", "") == "1",
+    # B2a (v0.5.1): the server enforces a per-job worker key (a flag only, never key
+    # material); the gateway then sends that key and no client credential.
+    "worker_key":           bool(os.environ.get("LLMGW_WORKER_KEY_FILE", "")),
 }
 la = os.environ.get("LAST_ACTIVITY_FOR_JSON", "null")
 d["last_activity"] = None if la in ("null", "") else int(la)
+if os.environ.get("LLMGW_VERIFY_OP"):
+    sys.path.insert(0, os.environ["LLMGW_VERIFY_HELPERS"])
+    from llmgw_verification import registry_state
+    d["state"] = registry_state(d, os.environ)
 json.dump(d, sys.stdout, indent=2)
 sys.stdout.write("\n")
 PY
     mv -f "${REG_TMP}" "${REG_FILE}"
-    self_register
+    if [ -n "${LLMGW_VERIFY_OP:-}" ] && [ "${state}" = "ready" ]; then
+        if grep -q '"state": "verifying"' "${REG_FILE}" 2>/dev/null; then
+            state="verifying"
+        else
+            LLMGW_VERIFY_RELEASED=1
+        fi
+    fi
+    if [ "${kind}" = "final" ]; then
+        # nothing in flight and nothing later: the final state is the last thing sent
+        _reg_stop_reporter
+        self_register "${state}" final
+    else
+        _reg_enqueue "${state}" "${kind}"
+    fi
 }
 
 # Phase 2 (2026-09-07): ALSO push the record to the gateway, which stores it in
@@ -364,14 +421,269 @@ PY
 # Non-fatal by design; --no-alpn is REQUIRED on the compute-node -> gateway path
 # (a middlebox resets any ClientHello carrying ALPN — GOTCHAS #36). The secret is
 # read from a 0600 file in the NFS home, never from the PBS environment.
-self_register() {
-    [ -n "${LLMGW_REG_URL:-}" ] && [ -r "${LLMGW_REG_SECRET_FILE:-/nonexistent}" ] || return 0
-    curl --no-alpn -sS -m 5 -o /dev/null -X POST \
-        -H "Authorization: Bearer $(cat "${LLMGW_REG_SECRET_FILE}")" \
-        -H "Content-Type: application/json" --data-binary @"${REG_FILE}" \
-        "${LLMGW_REG_URL}" 2>>"${VLLM_LOG:-/dev/null}" || true
+# v0.4.0 (review of f2cc64f, finding 2): the secret goes to curl through a private 0600
+# header file (-H @file), never its argv (/proc/<pid>/cmdline is readable by every user on
+# the node). printf is a bash builtin: the secret is not in any process's arguments.
+# v0.4.0 (review of fb36069, finding 5): the header is rewritten from the CURRENT secret
+# before every registration, so a rotated secret takes effect at the next heartbeat; an
+# unreadable or empty secret skips this registration instead of sending a stale one.
+_reg_header_file() {
+    local secret
+    secret="$(cat "${LLMGW_REG_SECRET_FILE}" 2>/dev/null)" && [ -n "${secret}" ] || return 1
+    if [ -z "${REG_HDR:-}" ] || [ ! -f "${REG_HDR}" ]; then
+        REG_HDR="$(umask 077; mktemp "${TMPDIR:-/tmp}/llmgw-reg.XXXXXX")" || return 1
+    fi
+    (umask 077; printf 'Authorization: Bearer %s\n' "${secret}" > "${REG_HDR}")
 }
-remove_registry() { [ "${LLMGW_PROBE:-0}" = "1" ] || rm -f "${REG_FILE}"; }
+# v0.5.8 (2026-10-20): registrations from node01 never landed. Its first nameserver does not
+# answer, every lookup waits the 5 s resolver timeout, and the old `curl -m 5` gave up at
+# exactly that point. The failures were invisible: HTTP errors were discarded, and curl's
+# own errors were appended to the engine log, which the engine (or the B2a redaction
+# filter) writes without O_APPEND, so those lines were overwritten. Now:
+#   * a bounded timeout that covers a resolver fallback (LLMGW_REG_TIMEOUT_S, 20 s, 1-60);
+#     the exit-time registration has its own ceiling (LLMGW_REG_FINAL_TIMEOUT_S, 5 s, 1-5)
+#     so cleanup runs well inside PBS's kill delay;
+#   * success = curl exit 0 AND an HTTP 2xx; anything else is a failure;
+#   * the outcome goes to the job's own REG_LOG (curl exit, HTTP status, elapsed time, and
+#     curl's one-line error), one line per failure and per change of outcome -- never the
+#     secret, the header file or the reply;
+#   * after a failure, heartbeats for an unchanged state wait LLMGW_REG_BACKOFF_S (60 s,
+#     0-3600); a state change and the exit-time registration always try;
+#   * invalid settings fall back to their defaults and are noted once; never fatal.
+# Review of b234838 (2026-10-20): registration never blocks the idle loop, whose
+# port-ownership check (vllm_listener_is_ours) must keep its 10 s cadence:
+#   * write_registry only writes files: the record, then a snapshot and a request
+#     (generation, state, kind) in a private outbox; it never waits for the network;
+#   * one background reporter sends serially, always the LATEST snapshot (heartbeats queued
+#     behind a slow send collapse into one);
+#   * at exit the reporter and any send in flight are stopped FIRST, then the final state is
+#     sent synchronously under the exit ceiling: no `ready` is sent after `stopped`. Known
+#     limit: a request the gateway already received and is still processing cannot be
+#     ordered from here; that needs server-side sequencing (separate work).
+# No address is pinned (a cached address would go stale across DNS changes or failover).
+_reg_note() {
+    printf '%s register %s\n' "$(date -Iseconds)" "$*" >> "${REG_LOG:-/dev/null}" 2>/dev/null || true
+}
+# _reg_int NAME DEFAULT MIN MAX -> _REG_INT: ${NAME} as an integer in [MIN, MAX]; unset gives
+# DEFAULT; anything else gives DEFAULT and is noted once per process. Never fails.
+_reg_int() {
+    local name="$1" v
+    v="${!name:-}"
+    _REG_INT="$2"
+    [ -n "${v}" ] || return 0
+    if [[ "${v}" =~ ^[0-9]{1,6}$ ]] && (( 10#${v} >= $3 && 10#${v} <= $4 )); then
+        _REG_INT="$(( 10#${v} ))"
+        return 0
+    fi
+    case " ${_REG_WARNED:-} " in
+        *" ${name} "*) ;;
+        *) _REG_WARNED="${_REG_WARNED:-} ${name}"
+           _reg_note "invalid ${name}='${v:0:20}' (allowed $3-$4); using $2" ;;
+    esac
+    return 0
+}
+# One registration, synchronously (the reporter's send, and the exit-time one).
+self_register() {
+    local state="${1:-}" kind="${2:-}"
+    _REG_RESULT=none            # none | deferred | fail | ok (read by the reporter)
+    # not configured (a job launched outside the gateway): nothing to do, nothing to note
+    [ -n "${LLMGW_REG_URL:-}" ] && [ -n "${LLMGW_REG_SECRET_FILE:-}" ] || return 0
+    local now backoff timeout s f
+    # milliseconds (whole seconds where date has no %N), and a failed send restarts the clock
+    # when it ENDS: retries are never closer than LLMGW_REG_BACKOFF_S (a whole-second clock
+    # read before the send let one come about a second early). From %s.%N, never %3N: uutils
+    # coreutils renders %3N wrongly below 0.1 s (2026-10-21).
+    now="$(date +%s.%N 2>/dev/null)"; s="${now%%.*}"; f="${now#*.}000"
+    if [[ "${now}" == *.* && "${s}" =~ ^[0-9]+$ && "${f:0:3}" =~ ^[0-9]{3}$ ]]; then
+        now=$(( 10#${s} * 1000 + 10#${f:0:3} ))
+    else
+        now=$(( $(date +%s) * 1000 ))
+    fi
+    _reg_int LLMGW_REG_BACKOFF_S 60 0 3600; backoff=$(( _REG_INT * 1000 ))
+    if [ "${kind}" = "heartbeat" ] && [ "${now}" -lt "${_REG_RETRY_AFTER:-0}" ]; then
+        _REG_RESULT=deferred
+        return 0
+    fi
+    # configured but unusable: never send a stale header; say so, and back off like a failure
+    if [ ! -r "${LLMGW_REG_SECRET_FILE}" ] || ! _reg_header_file; then
+        _REG_RETRY_AFTER=$(( now + backoff ))
+        _REG_LAST=fail
+        _REG_RESULT=fail
+        _reg_note "state=${state:-?} SKIPPED: registration secret unreadable or empty"
+        return 0
+    fi
+    if [ "${kind}" = "final" ]; then
+        _reg_int LLMGW_REG_FINAL_TIMEOUT_S 5 1 5
+    else
+        _reg_int LLMGW_REG_TIMEOUT_S 20 1 60
+    fi
+    timeout="${_REG_INT}"
+    local out rc=0
+    out="$(curl --no-alpn -sS --connect-timeout "${timeout}" -m "${timeout}" -o /dev/null \
+        -w '\n@@ %{http_code} %{time_total}\n' -X POST \
+        -H @"${REG_HDR}" \
+        -H "Content-Type: application/json" --data-binary @"${REG_FILE}" \
+        "${LLMGW_REG_URL}" 2>&1)" || rc=$?
+    local code="000" secs="?" err="" line
+    while IFS= read -r line; do
+        case "${line}" in
+            "@@ "*) read -r _ code secs <<< "${line}" ;;
+            curl:*) [ -n "${err}" ] || err="${line:0:200}" ;;
+        esac
+    done <<< "${out}"
+    if [ "${rc}" = "0" ] && [ "${code}" -ge 200 ] 2>/dev/null && [ "${code}" -lt 300 ]; then
+        _REG_RETRY_AFTER=0
+        _REG_RESULT=ok
+        if [ "${_REG_LAST:-}" != "ok" ]; then
+            _reg_note "state=${state:-?} ok http=${code} t=${secs}s$([ "${_REG_LAST:-}" = "fail" ] && echo " (recovered)")"
+        fi
+        _REG_LAST=ok
+    else
+        now="$(date +%s.%N 2>/dev/null)"; s="${now%%.*}"; f="${now#*.}000"
+        if [[ "${now}" == *.* && "${s}" =~ ^[0-9]+$ && "${f:0:3}" =~ ^[0-9]{3}$ ]]; then
+            now=$(( 10#${s} * 1000 + 10#${f:0:3} ))
+        else
+            now=$(( $(date +%s) * 1000 ))
+        fi
+        _REG_RETRY_AFTER=$(( now + backoff ))
+        _REG_LAST=fail
+        _REG_RESULT=fail
+        _reg_note "state=${state:-?} FAILED curl=${rc} http=${code} t=${secs}s${err:+ ${err}}"
+    fi
+    return 0
+}
+# The reporter's private outbox: "rec" (the snapshot to send), "req" (generation, state,
+# kind) and "reporter.pid". rec and req are replaced atomically; the reporter only reads them.
+_reg_outbox() {
+    if [ -z "${REG_OUTBOX:-}" ] || [ ! -d "${REG_OUTBOX}" ]; then
+        REG_OUTBOX="$(umask 077; mktemp -d "${TMPDIR:-/tmp}/llmgw-regq.XXXXXX")" || return 1
+    fi
+}
+# Review of de55696 (finding 1): the reporter runs in its OWN process group (setsid), and
+# every sender it starts stays in that group even after the reporter itself dies -- so the
+# group, not the reporter's process tree, is the lifetime boundary that is stopped before a
+# restart and before the final registration. Its environment carries a marker (this job's
+# outbox path, LLMGW_REG_REPORTER) that is checked on every member before the group is
+# signalled: a recycled process id never takes anyone else's process group with it.
+_reg_ours() {           # PID -> 0 if that live process carries this job's reporter marker
+    local env
+    env="$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null)" || return 1
+    [ -n "${env}" ] && grep -qxF "LLMGW_REG_REPORTER=${REG_OUTBOX:-}" <<< "${env}"
+}
+_reg_group_is_ours() {  # PGID -> 0 if the group has live members and every one carries it
+    local p n=0 env
+    for p in $(pgrep -g "$1" 2>/dev/null); do
+        env="$(tr '\0' '\n' < "/proc/${p}/environ" 2>/dev/null)" || continue
+        [ -n "${env}" ] || continue                     # a zombie, or a process just gone
+        grep -qxF "LLMGW_REG_REPORTER=${REG_OUTBOX:-}" <<< "${env}" || return 1
+        n=$(( n + 1 ))
+    done
+    [ "${n}" -gt 0 ]
+}
+_reg_reporter_pid() {
+    local pid
+    pid="$(cat "${REG_OUTBOX:-/nonexistent}/reporter.pid" 2>/dev/null || true)"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || pid="${REG_REPORTER_PID:-}"
+    [[ "${pid}" =~ ^[0-9]+$ ]] && echo "${pid}"
+    return 0
+}
+# Stop the reporter's whole process group -- its loop and any sender, also one whose
+# parent already died: freeze it so nothing new starts, then kill it; bounded wait until
+# it is gone.
+_reg_stop_reporter() {
+    local pid i
+    pid="$(_reg_reporter_pid)"
+    REG_REPORTER_PID=""
+    [ -n "${pid}" ] || return 0
+    if _reg_group_is_ours "${pid}"; then
+        kill -STOP -- "-${pid}" 2>/dev/null || true
+        kill -KILL -- "-${pid}" 2>/dev/null || true
+    fi
+    wait "${pid}" 2>/dev/null || true
+    for i in $(seq 1 20); do
+        _reg_group_is_ours "${pid}" || break
+        sleep 0.1
+    done
+    rm -f "${REG_OUTBOX:-/nonexistent}/reporter.pid" 2>/dev/null || true
+    return 0
+}
+_reg_start_reporter() {
+    _reg_stop_reporter                  # an earlier group, even with a dead leader, goes first
+    local fns i
+    fns="$(declare -f _reg_note _reg_int _reg_header_file self_register _reg_reporter)"
+    LLMGW_REG_REPORTER="${REG_OUTBOX}" REG_OUTBOX="${REG_OUTBOX}" REG_HDR="${REG_HDR:-}" \
+        REG_LOG="${REG_LOG:-}" setsid bash -c "${fns}
+_reg_reporter" </dev/null >/dev/null 2>>"${REG_LOG:-/dev/null}" &
+    REG_REPORTER_PID=$!
+    # until it runs with its marker (bounded), so a liveness check never mistakes the
+    # moment before exec for a dead reporter
+    for i in $(seq 1 40); do
+        [ -s "${REG_OUTBOX}/reporter.pid" ] && return 0
+        sleep 0.05
+    done
+    return 1
+}
+# Queue the current record for the reporter (starting or restarting it); returns at once.
+_reg_enqueue() {
+    local state="${1:-}" kind="${2:-}" pid
+    [ -n "${LLMGW_REG_URL:-}" ] && [ -n "${LLMGW_REG_SECRET_FILE:-}" ] || return 0
+    if ! _reg_outbox; then
+        _reg_note "state=${state:-?} SKIPPED: cannot create the registration outbox"
+        return 0
+    fi
+    _REG_GEN=$(( ${_REG_GEN:-0} + 1 ))
+    { cp -f "${REG_FILE}" "${REG_OUTBOX}/rec.tmp" && mv -f "${REG_OUTBOX}/rec.tmp" "${REG_OUTBOX}/rec" \
+      && printf '%s %s %s\n' "${_REG_GEN}" "${state:--}" "${kind:--}" > "${REG_OUTBOX}/req.tmp" \
+      && mv -f "${REG_OUTBOX}/req.tmp" "${REG_OUTBOX}/req"; } 2>/dev/null || return 0
+    pid="$(_reg_reporter_pid)"
+    if { [ -z "${pid}" ] || ! _reg_ours "${pid}"; } && [ "$(date +%s)" -ge "${_REG_START_RETRY_AFTER:-0}" ]; then
+        [ -z "${_REG_REPORTER_STARTED:-}" ] || _reg_note "reporter ${pid:-?} ended unexpectedly; restarting it"
+        # the header file is created HERE, so the reporter shares it and on_exit removes it
+        if [ -z "${REG_HDR:-}" ] || [ ! -f "${REG_HDR}" ]; then
+            REG_HDR="$(umask 077; mktemp "${TMPDIR:-/tmp}/llmgw-reg.XXXXXX")" || REG_HDR=""
+        fi
+        _REG_REPORTER_STARTED=1
+        if ! _reg_start_reporter; then
+            # never let a reporter that cannot start cost the idle loop more than once a minute
+            _REG_START_RETRY_AFTER=$(( $(date +%s) + 60 ))
+            _reg_note "state=${state:-?} reporter did not start (setsid: $(command -v setsid || echo missing)); retrying in 60 s"
+        fi
+    fi
+    return 0
+}
+# The background reporter (its own process group; see above): sends the newest queued
+# record, one at a time, for the job's life. Review of de55696 (finding 2): a snapshot is
+# done only when it was DELIVERED (HTTP 2xx) or superseded by a newer one; a failed or
+# deferred one stays pending and is retried once the back-off expires -- no further
+# registry write (user traffic) is needed. A new state never waits; a heartbeat for the
+# same state, and every retry, waits out the back-off.
+_reg_reporter() {
+    trap - EXIT INT TERM
+    set +e
+    echo "$$" > "${REG_OUTBOX}/reporter.pid"
+    local done_gen=0 tried_gen=0 tried_state="" gen state kind send_kind
+    while :; do
+        if read -r gen state kind 2>/dev/null < "${REG_OUTBOX}/req" && [ "${gen}" != "${done_gen}" ] \
+           && cp -f "${REG_OUTBOX}/rec" "${REG_OUTBOX}/sending.json" 2>/dev/null; then
+            [ "${state}" = "-" ] && state=""
+            [ "${kind}" = "-" ] && kind=""
+            send_kind="${kind}"
+            if [ "${gen}" = "${tried_gen}" ]; then
+                send_kind=heartbeat                 # a retry waits out the back-off
+            elif [ "${kind}" = "heartbeat" ] && [ "${state}" != "${tried_state}" ]; then
+                send_kind=""                        # a new state never waits
+            fi
+            REG_FILE="${REG_OUTBOX}/sending.json" self_register "${state}" "${send_kind}"
+            if [ "${_REG_RESULT:-}" != "deferred" ]; then
+                tried_gen="${gen}"
+                tried_state="${state}"
+            fi
+            [ "${_REG_RESULT:-}" = "ok" ] && done_gen="${gen}"
+        fi
+        sleep 1
+    done
+}
+remove_registry() { [ "${LLMGW_PROBE:-0}" = "1" ] || rm -f "${REG_FILE}" "${REG_FILE%.json}.verify-approved"; }
 export MODEL_NAME SERVED_NAME PORT IDLE_TIMEOUT_MINUTES WALLTIME_SECONDS WORKER_GROUP
 
 # ============================ Trap (single-shot, fires once) =================
@@ -381,29 +693,73 @@ BOOT_OK=0
 on_exit() {
     [ "${_EXITING:-0}" = "1" ] && return || true
     _EXITING=1
+    [ -z "${VERIFY_TOML:-}" ] || rm -f "${VERIFY_TOML}"
     trap - EXIT INT TERM
     set +e
     local final_state="stopped"
     [ "${BOOT_OK}" = "0" ] && final_state="failed"
-    write_registry "${final_state}"
+    write_registry "${final_state}" null final
     vllm_cleanup
     sleep 2
     remove_registry
+    rm -f "${REG_HDR:-}"
+    [ -n "${REG_OUTBOX:-}" ] && rm -rf "${REG_OUTBOX}"
+    [ -n "${LLMGW_KEY_DIR:-}" ] && rm -rf "${LLMGW_KEY_DIR}"
 }
 trap on_exit EXIT INT TERM
+
+# B2a (v0.5.1): a gateway-launched SGLang job (a group listed in the gateway's [worker_auth])
+# enforces its own per-job key (v0.5.4: a vLLM job too, on every route via llmgw_vllm_auth), HMAC(worker-key secret, job id), derived HERE from the secret
+# file the gateway names (a path in the Variable_List; the secret never is). The key goes to
+# 0600 files in a private tmpfs dir and from there through the v0.4.0 path below (environment
+# + in-memory shim; never a command line). Identity jobs already bring their own key. A
+# secret that cannot be read, or whose fingerprint differs from the gateway's copy, stops the
+# job: it never starts unprotected while the gateway expects a key.
+if [ -z "${LLMGW_WORKER_KEY_FILE:-}" ] && [ -n "${LLMGW_WORKER_KEY_SECRET_FILE:-}" ]; then
+    if [ "${BACKEND}" != "sglang" ] && [ "${BACKEND}" != "vllm" ]; then
+        echo "[worker-key] backend ${BACKEND}: not supported, launching without a worker key"
+    else
+        LLMGW_KEY_DIR="$(umask 077; mktemp -d -p /dev/shm llmgw-key.XXXXXX 2>/dev/null \
+                         || mktemp -d -p "${TMPDIR:-/tmp}" llmgw-key.XXXXXX)" \
+            || { echo "ERROR: [worker-key] cannot create a private key directory"; exit 1; }
+        if ! _wk_fp="$(python3 "${BACKEND_DIR}/llmgw_worker_key.py" derive "${LLMGW_WORKER_KEY_SECRET_FILE}" \
+                        "${PBS_JOBID}" "${LLMGW_KEY_DIR}" "${LLMGW_WORKER_KEY_FP:-}")"; then
+            echo "ERROR: [worker-key] no worker key (see above); refusing to start unprotected"
+            exit 1
+        fi
+        LLMGW_WORKER_KEY_FILE="${LLMGW_KEY_DIR}/key"
+        LLMGW_WORKER_HDR_FILE="${LLMGW_KEY_DIR}/hdr"
+        export LLMGW_WORKER_KEY_FILE LLMGW_WORKER_HDR_FILE
+        echo "[worker-key] ON: per-job key derived (secret fingerprint ${_wk_fp})"
+    fi
+fi
 
 # ============================ Boot ===========================================
 write_registry "pending"
 vllm_setup_env
 EXPECTED_GPUS=$(( NNODES * GPUS_PER_NODE ))
 
+# v0.4.0: an identity job's server enforces its per-job worker key. It reaches the
+# container through the environment (APPTAINERENV_*: /proc/<pid>/environ is private to the
+# account), never a command line (/proc/<pid>/cmdline is readable by every user on the node).
+if [ -n "${LLMGW_WORKER_KEY_FILE:-}" ]; then
+    case "${BACKEND}" in
+        sglang|vllm) ;;
+        *) echo "ERROR: the worker key needs the sglang or vllm backend (got ${BACKEND})"; exit 1 ;;
+    esac
+    [ -r "${LLMGW_WORKER_KEY_FILE}" ] && [ -r "${LLMGW_WORKER_HDR_FILE:-/nonexistent}" ] \
+        || { echo "ERROR: worker key files unreadable"; exit 1; }
+    APPTAINERENV_LLMGW_WORKER_KEY="$(tr -d '[:space:]' < "${LLMGW_WORKER_KEY_FILE}")"
+    export APPTAINERENV_LLMGW_WORKER_KEY LLMGW_WORKER_HDR_FILE
+fi
 vllm_start_ray_cluster "${GPUS_PER_NODE}"
 vllm_wait_ray_cluster "${EXPECTED_GPUS}"
 vllm_launch_server
 vllm_wait_server_ready
 BOOT_OK=1
+verify_started_at=$(date +%s)
 
-write_registry "ready" "$(date +%s)"
+write_registry "ready" "${verify_started_at}"
 echo
 echo "==== worker ${PBS_JOBID} READY at ${HEAD_IP}:${PORT} ===="
 echo
@@ -464,8 +820,27 @@ metric_sum() {
 # For comfyui, VLLM_PID is aliased to COMFYUI_PID (set in comfyui_launch_server).
 VLLM_PID="${VLLM_PID:-${COMFYUI_PID:-}}"
 while kill -0 "${VLLM_PID}" 2>/dev/null; do
-    sleep 30
+    if [ -n "${LLMGW_WORKER_HDR_FILE:-}" ]; then
+        # v0.4.0: an identity job's port must stay held by its own server; if anything else
+        # holds it, stop at once (the gateway sends this job's key and users' requests there).
+        # v0.5.4: every keyed job, through the backend-neutral name (sglang.sh aliases it).
+        sleep 10
+        if ! vllm_listener_is_ours >/dev/null 2>&1; then
+            echo "[identity] port ${PORT} is no longer held by this job's server: stopping"
+            break
+        fi
+    else
+        sleep 30
+    fi
     now=$(date +%s)
+    # Poll the approval even while idle, and exit if quarantine outlives its deadline.
+    if [ -n "${LLMGW_VERIFY_OP:-}" ] && [ -z "${LLMGW_VERIFY_RELEASED:-}" ]; then
+        if [ $(( now - verify_started_at )) -ge "${LLMGW_VERIFY_DEADLINE_S:-900}" ]; then
+            echo "[verify] quarantine deadline (${LLMGW_VERIFY_DEADLINE_S:-900}s) exceeded without release permit; stopping"
+            break
+        fi
+        write_registry "ready" "${last_active_at}" heartbeat || true
+    fi
 
     body="$(scrape_metrics)" || { echo "[idle] /metrics unreachable — keeping last_active_at"; continue; }
 
@@ -485,7 +860,7 @@ while kill -0 "${VLLM_PID}" 2>/dev/null; do
 
     if [ "${busy}" = "1" ] || [ "${ticked}" = "1" ]; then
         last_active_at="${now}"
-        write_registry "ready" "${now}" 2>/dev/null || true
+        write_registry "ready" "${now}" heartbeat 2>/dev/null || true
     fi
 
     idle_for=$(( now - last_active_at ))

@@ -9,6 +9,8 @@ token_prefix, label) — the tenant context every downstream feature keys on
 Two token sources are checked, in order:
   1. cfg.token_store     — hashed JSON file (production)
   2. cfg.bearer_tokens   — inline plaintext list (dev / migration)
+A third family, free-scheme tokens (prefix lgu_, Phase B), is routed by prefix BEFORE
+either: verified only by app.state.scheme_cache (scheme.py), never by the two above.
 
 Role hierarchy (v3 — three-tier delegation):
   Super Admin    = role "owner" of the default group (gateway-admin), or role "dev"
@@ -25,6 +27,7 @@ from typing import Optional
 
 from fastapi import HTTPException, Request, status
 
+from . import scheme as scheme_mod
 from .config import GatewayConfig
 
 log = logging.getLogger("llm_gateway.auth")
@@ -44,6 +47,11 @@ class AuthCtx:
     # Set by verify_request_ctx from cfg.default_group so the is_superadmin
     # property works without callers needing to pass the config separately.
     default_group: str = "gateway-admin"
+    # Phase B (B1): a free-scheme account (lgu_ token). `user` is then the immutable
+    # account_id (UUID) the ledger keys on; display_name is the AD account name.
+    scheme: bool = False
+    account_id: str = ""
+    display_name: str = ""
 
     def __str__(self) -> str:     # keeps the old log-string behavior
         lbl = f" ({self.label})" if self.label else ""
@@ -118,6 +126,19 @@ def verify_request_ctx(req: Request, cfg: GatewayConfig) -> AuthCtx:
     token = _extract_bearer(req)
     if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="missing bearer token")
+
+    # Phase B (B1): a scheme token is verified ONLY against the scheme store's cache and
+    # fails closed (503 while the cache is stale, 401/403 otherwise). It never reaches
+    # the legacy store below, and a legacy token never reaches the scheme store.
+    if scheme_mod.is_scheme_token(token):
+        app = (getattr(req, "scope", None) or {}).get("app")
+        if not getattr(cfg.scheme, "enabled", False):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, detail="invalid bearer token")
+        cache = getattr(getattr(app, "state", None), "scheme_cache", None)
+        if cache is None:                       # enabled but not running (no DSN, start-up)
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                detail="scheme accounts unavailable; try again later")
+        return cache.verify(token, cfg)
 
     # Hashed store first (production path)
     if cfg.token_store:

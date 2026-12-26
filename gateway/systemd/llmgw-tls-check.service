@@ -1,0 +1,7 @@
+[Unit]
+Description=Alarm when the gateway's TLS certificate has fewer than 21 days left (check only, v0.3.66)
+# GATEWAY_HOST primary: *.<your-domain> is a commercial certificate renewed by its buyer, not by us.
+
+[Service]
+Type=oneshot
+ExecStart=%h/CHECKOUT_ROOT/llm-gateway/scripts/ops/llmgw-renew-tls --check-only --days 21

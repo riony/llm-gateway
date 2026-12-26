@@ -37,13 +37,68 @@ def audit_row(entry: dict) -> tuple:
              e.pop("actor", "?"), e.pop("user", None), e.pop("prefix", None), json.dumps(e), h))
 
 
+# Token-sync repair (2026-11): the ONE token upsert, shared by the live mirror, the token
+# reconciler and pg-backfill. A prefix's identity (its hash) is never rewritten: a different
+# hash updates nothing (I9, reported by the reconciler as a conflict). A revocation already in
+# Postgres is never cleared (I3, monotone): coalesce keeps it.
+TOKEN_UPSERT_SQL = """insert into tokens (prefix, hash, username, grp, role, label, allowed_models, created_at, revoked_at, updated_at)
+    values (%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,now())
+    on conflict (prefix) do update set username=excluded.username, grp=excluded.grp, role=excluded.role,
+      label=excluded.label, allowed_models=excluded.allowed_models, created_at=excluded.created_at,
+      revoked_at=coalesce(tokens.revoked_at, excluded.revoked_at), updated_at=now()
+    where tokens.hash = excluded.hash"""
+# The reconciler's variant also skips a row the live path changed after its snapshot time T0.
+TOKEN_UPSERT_SQL_AT = TOKEN_UPSERT_SQL + " and tokens.updated_at <= %s"
+
+
+def token_params(rec: Any) -> tuple:
+    """Parameters for TOKEN_UPSERT_SQL from a TokenRecord (or anything with its fields)."""
+    return (rec.prefix, rec.hash, rec.user, rec.group, rec.role, rec.label,
+            json.dumps(list(getattr(rec, "allowed_models", []) or [])), rec.created_at, rec.revoked_at)
+
+
+_MIGRATE_LOCK = "llmgw:migrate"
+MIGRATE_WAIT_SECONDS = 60
+# Lock-wait limit for each statement of a schema run (not a deadline for the run or for
+# start-up). Statements such as ALTER TABLE ... ADD COLUMN IF NOT EXISTS take their table
+# lock at every run, even when nothing changes; behind a long transaction they would wait
+# without end (start-up awaits migrate(), so the gateway would never listen) and, while
+# queued, block other sessions' use of that table (AD follow-up item 1).
+SCHEMA_LOCK_WAIT_SECONDS = 5
+
+
+def _schema_sql() -> str:
+    """schema.sql as one implicit transaction whose lock waits are bounded. SET LOCAL ends
+    with that transaction, applied or rolled back, so the connection's own settings are
+    back in force for whatever runs on it next."""
+    return f"SET LOCAL lock_timeout = '{int(SCHEMA_LOCK_WAIT_SECONDS)}s';\n" + SCHEMA.read_text()
+
+
 def migrate(dsn: str) -> int:
     """Apply schema.sql idempotently; returns the schema version. Sync — run
-    from the CLI or startup, never from a request handler."""
+    from the CLI or startup, never from a request handler.
+
+    One run of the file at a time across processes (a session advisory lock, waited for at
+    most MIGRATE_WAIT_SECONDS here; PgWriter's apply on connect skips while another run holds
+    it): two concurrent runs of the file deadlock on lock upgrades, and one of them failed
+    every time (CREATE INDEX IF NOT EXISTS keeps a ShareLock to the end of the run, a later
+    ALTER TABLE wants AccessExclusive; found by the AD C3 tests,
+    test_two_concurrent_migrations_are_idempotent). A table lock the run cannot get within
+    SCHEMA_LOCK_WAIT_SECONDS fails it, all or nothing (start-up logs it and goes on; the
+    scheme guard keeps the scheme off while v15 is missing)."""
     import psycopg
     with psycopg.connect(dsn, autocommit=True) as con:
-        con.execute(SCHEMA.read_text())
-        return con.execute("select max(version) from schema_version").fetchone()[0]
+        con.execute(f"set lock_timeout = '{int(MIGRATE_WAIT_SECONDS)}s'")
+        con.execute("select pg_advisory_lock(hashtextextended(%s, 0))", (_MIGRATE_LOCK,))
+        con.execute("reset lock_timeout")
+        try:
+            con.execute(_schema_sql())
+            return con.execute("select max(version) from schema_version").fetchone()[0]
+        finally:
+            try:
+                con.execute("select pg_advisory_unlock(hashtextextended(%s, 0))", (_MIGRATE_LOCK,))
+            except Exception:
+                pass                                    # closing the connection releases it too
 
 
 @dataclass
@@ -150,14 +205,41 @@ class PgWriter:
     def record_usage(self, *, ts: int, user: str, group: str, token_prefix: str, model: str,
                      prompt_tokens: int, completion_tokens: int, cached_tokens: int,
                      latency_ms: int, status: int, jobid: str, requested_model: Optional[str],
-                     src_id: Optional[int] = None) -> None:
+                     src_id: Optional[int] = None, request_id: Optional[str] = None,
+                     usage_quality: Optional[str] = None, stream: Optional[bool] = None,
+                     finish_reason: Optional[str] = None, error_class: Optional[str] = None,
+                     timings: Optional[dict] = None) -> None:
+        t = timings or {}
         self._put("""insert into usage (ts, username, grp, token_prefix, model, prompt_tokens,
-                     completion_tokens, cached_tokens, latency_ms, status, jobid, requested_model, src_gateway, src_id)
-                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                     completion_tokens, cached_tokens, latency_ms, status, jobid, requested_model, src_gateway, src_id,
+                     request_id, usage_quality, stream, finish_reason, error_class,
+                     t_boot_ready_ms, t_dispatched_ms, t_first_byte_ms, t_first_output_ms, t_last_output_ms, t_closed_ms)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                      on conflict (src_gateway, src_id) where src_id is not null do nothing""",
                   (ts, user, group, token_prefix, model, prompt_tokens, completion_tokens,
-                   cached_tokens, latency_ms, status, jobid, requested_model, self.src_gateway, src_id),
+                   cached_tokens, latency_ms, status, jobid, requested_model, self.src_gateway, src_id,
+                   request_id, usage_quality, stream, finish_reason, error_class,
+                   t.get("boot_ready"), t.get("dispatched"), t.get("first_byte"), t.get("first_output"),
+                   t.get("last_output"), t.get("closed")),
                   _table="usage")
+
+    def record_estimate(self, *, ts: int, group: str, user: str, model: str, tokens: int,
+                        src_id: Optional[int], request_id: Optional[str] = None) -> None:
+        """v0.3.66: mirror one request-priority estimate (SQLite priority_estimates rowid
+        = src_id), so another gateway's shared read counts it once."""
+        self._put("""insert into priority_estimates (ts, grp, username, model, tokens, src_gateway, src_id, request_id)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s)
+                     on conflict (src_gateway, src_id) where src_id is not null do nothing""",
+                  (ts, group, user, model, int(tokens), self.src_gateway, src_id, request_id),
+                  _table="priority_estimates")
+
+    def record_job_identity(self, *, jobid_short: str, group: str, account: str, key_id: str,
+                            claim_id: str, gateway_id: str) -> None:
+        """v0.4.0 (schema v7): the identity a job was submitted as. First write wins: a
+        row is never rewritten, so no later config can change which account owns a job."""
+        self._put("""insert into job_identities (jobid_short, grp, account, key_id, claim_id, gateway_id)
+                     values (%s,%s,%s,%s,%s,%s) on conflict (jobid_short) do nothing""",
+                  (jobid_short, group, account, key_id, claim_id, gateway_id), _table="job_identities")
 
     JOB_HISTORY_COLS = ("jobid","jobid_short","group_name","pbs_project","model","served_name","host","state",
                         "started_at","ended_at","end_reason","walltime_used","tokens_served","prompt_tokens",
@@ -175,13 +257,7 @@ class PgWriter:
                   tuple(row.get(c) for c in cols) + (self.src_gateway, src_id))
 
     def upsert_token(self, rec: Any) -> None:
-        self._put("""insert into tokens (prefix, hash, username, grp, role, label, allowed_models, created_at, revoked_at, updated_at)
-                     values (%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,now())
-                     on conflict (prefix) do update set hash=excluded.hash, username=excluded.username, grp=excluded.grp,
-                       role=excluded.role, label=excluded.label, allowed_models=excluded.allowed_models,
-                       revoked_at=excluded.revoked_at, updated_at=now()""",
-                  (rec.prefix, rec.hash, rec.user, rec.group, rec.role, rec.label,
-                   json.dumps(list(getattr(rec, "allowed_models", []) or [])), rec.created_at, rec.revoked_at))
+        self._put(TOKEN_UPSERT_SQL, token_params(rec), _table="tokens")
 
     def audit(self, entry: dict) -> None:
         self._put(*audit_row(entry))
@@ -189,17 +265,38 @@ class PgWriter:
     def upsert_worker(self, w: Any, *, source: str = "mirror") -> None:
         """source='mirror': copied from the shared storage registry by refresh() — must NOT
         overwrite a row the worker registered itself. source='self': the worker's
-        own POST — authoritative, refreshes heartbeat_at."""
+        own POST — authoritative, refreshes heartbeat_at.
+
+        v0.3.63 (2026-10-07): started_at / walltime_seconds are refreshed too.
+        They were insert-only, so a REQUEUED job (worker_multi re-runs, new
+        STARTED_AT) kept the pre-requeue values in the DB forever — job 68707
+        restarted 2026-09-30, the DB still said 2026-09-19, and in enforce mode
+        the replacement loop read the stale row and submitted successors against
+        an expiry that had already passed: 80 duplicates queued 10-03..10-07.
+        Empty/zero incoming values never clobber (an old-schema worker without
+        them keeps whatever is known)."""
         guard = "" if source == "self" else " where workers.source = 'mirror'"
+        # v0.3.64: priority_scheduling (schema v5) -- the worker says it was launched with
+        # --enable-priority-scheduling; the gateway sends levels only to such workers.
+        # B2a: worker_key (schema v10) -- the worker enforces its per-job key.
         self._put(f"""insert into workers (reg_file, jobid, model, served_model_name, host, port, state, started_at,
-                     last_activity, idle_timeout_minutes, walltime_seconds, grp, source, heartbeat_at, updated_at)
-                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now(),now())
+                     last_activity, idle_timeout_minutes, walltime_seconds, grp, source, priority_scheduling,
+                     worker_key, heartbeat_at, updated_at)
+                     values (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now(),now())
                      on conflict (reg_file) do update set state=excluded.state, host=excluded.host, port=excluded.port,
+                       started_at=case when excluded.started_at is not null and excluded.started_at <> ''
+                                       then excluded.started_at else workers.started_at end,
+                       walltime_seconds=case when excluded.walltime_seconds > 0
+                                             then excluded.walltime_seconds else workers.walltime_seconds end,
                        last_activity=excluded.last_activity, grp=excluded.grp, source=excluded.source,
+                       priority_scheduling=excluded.priority_scheduling,
+                       worker_key=excluded.worker_key,
                        heartbeat_at=now(), updated_at=now(){guard}""",
                   (w.reg_file or f"{w.jobid.split('.')[0]}.json", w.jobid, w.model, w.served_model_name,
                    w.host, int(w.port or 0), w.state, w.started_at, w.last_activity,
-                   int(w.idle_timeout_minutes), int(w.walltime_seconds or 0), w.group, source))
+                   int(w.idle_timeout_minutes), int(w.walltime_seconds or 0), w.group, source,
+                   getattr(w, "priority_scheduling", False) is True,
+                   getattr(w, "worker_key", False) is True))
 
     def delete_worker(self, reg_file: str) -> None:
         self._put("delete from workers where reg_file = %s", (reg_file,))
@@ -216,6 +313,24 @@ class PgWriter:
                         keepalives_interval=10, keepalives_count=3) as con:
                     self.connected = True; backoff = 1.0
                     log.info("pg mirror connected")
+                    # v0.3.64: apply the (idempotent) schema on every connect, so a column
+                    # added while the server was unreachable at start-up exists before
+                    # the first write that names it (else every such write is dropped).
+                    # Bounded lock waits, scoped to the schema run (_schema_sql): the writes
+                    # below run with this connection's own settings.
+                    try:
+                        cur = await con.execute("select pg_try_advisory_lock(hashtextextended(%s, 0))",
+                                                (_MIGRATE_LOCK,))
+                        if (await cur.fetchone())[0]:       # else another run is applying the same file
+                            try:
+                                await con.execute(_schema_sql())
+                            finally:
+                                await con.execute("select pg_advisory_unlock(hashtextextended(%s, 0))",
+                                                  (_MIGRATE_LOCK,))
+                        else:
+                            log.info("pg mirror: schema apply on connect skipped: another run holds the lock")
+                    except Exception as e:                  # read-only server, permissions
+                        log.warning("pg mirror: schema apply on connect failed: %s", type(e).__name__)
                     while True:
                         try:
                             item = await asyncio.wait_for(self._q.get(), timeout=self.ping_seconds)

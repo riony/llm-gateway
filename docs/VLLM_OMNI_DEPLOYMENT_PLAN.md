@@ -88,23 +88,23 @@ apptainer pull vllm-omni-cosmos3.sif docker://vllm/vllm-omni:cosmos3
 
 **Verification:** `apptainer run --nv vllm-omni.sif python3 -c "import vllm; print(vllm.__version__)"`
 
-**Location:** `/usr/local/containers/vllm-omni.sif` (or MODEL_STORE path used by existing containers)
+**Location:** `/usr/local/containers/vllm-omni.sif` (or SCRATCH_STORE path used by existing containers)
 
-#### 1.2 Download Model Weights to MODEL_STORE
+#### 1.2 Download Model Weights to SCRATCH_STORE
 
 ```bash
 # HunyuanImage-3.0 (~160GB BF16, ~90GB FP8)
 huggingface-cli download tencent/HunyuanImage-3.0 \
-  --local-dir /MODEL_STORE/llm-models/hunyuan-image-3
+  --local-dir /SCRATCH_STORE/llm-models/hunyuan-image-3
 # Note: directory must NOT contain dots (HunyuanImage-3.0 → hunyuan-image-3)
 
 # Cosmos3-Super-Text2Image (~128GB BF16)
 huggingface-cli download nvidia/Cosmos3-Super-Text2Image \
-  --local-dir /MODEL_STORE/llm-models/cosmos3-super-t2i
+  --local-dir /SCRATCH_STORE/llm-models/cosmos3-super-t2i
 
 # HunyuanVideo-1.5 (~45GB, 720p T2V variant)
 huggingface-cli download hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v \
-  --local-dir /MODEL_STORE/llm-models/hunyuan-video-1.5-720p-t2v
+  --local-dir /SCRATCH_STORE/llm-models/hunyuan-video-1.5-720p-t2v
 ```
 
 #### 1.3 Verify Special Dependencies in SIF
@@ -232,7 +232,7 @@ model_type     = "image_gen"
 hf_repo        = "tencent/HunyuanImage-3.0"
 parameters_b   = 80
 dtype          = "bf16"
-weights_dir    = "/MODEL_STORE/llm-models/hunyuan-image-3"
+weights_dir    = "/SCRATCH_STORE/llm-models/hunyuan-image-3"
 default_resolution = "1024x1024"
 
 [backend]
@@ -275,7 +275,7 @@ model_type     = "image_gen"
 hf_repo        = "nvidia/Cosmos3-Super-Text2Image"
 parameters_b   = 64
 dtype          = "bf16"
-weights_dir    = "/MODEL_STORE/llm-models/cosmos3-super-t2i"
+weights_dir    = "/SCRATCH_STORE/llm-models/cosmos3-super-t2i"
 default_resolution = "1280x720"
 
 [backend]
@@ -317,7 +317,7 @@ model_type     = "video_gen"
 hf_repo        = "hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-720p_t2v"
 parameters_b   = 8.3
 dtype          = "bf16"
-weights_dir    = "/MODEL_STORE/llm-models/hunyuan-video-1.5-720p-t2v"
+weights_dir    = "/SCRATCH_STORE/llm-models/hunyuan-video-1.5-720p-t2v"
 default_resolution = "1280x720"
 
 [backend]

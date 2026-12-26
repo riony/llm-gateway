@@ -78,12 +78,12 @@ def test_query_failure_does_not_block_boots():
     assert _run(_reg((0, "not json", "")).find_inflight_job(SPEC, "lab-a")) is None
 
 
-# What `qstat -f -F json -u user` really returned on the the GPU cluster head (rc 0): the plain
+# What `qstat -f -F json -u user` really returned on the cluster1 head (rc 0): the plain
 # job table. v0.3.36 used that command and never parsed a reply.
 PBS_TABLE = ("\ngaas: \n                                                            Req'd  Req'd   Elap\n"
              "Job ID          Username Queue    Jobname    SessID NDS TSK Memory Time  S Time\n"
              "--------------- -------- -------- ---------- ------ --- --- ------ ----- - -----\n"
-             "64651.PBS_SERVER      operator.yo* SCHEDULER_QUEUE   LLM_QWEN3*    --    1  48  1000g 336:0 Q   -- \n")
+             "64651.PBS_SERVER      svc-llm* SCHEDULER_QUEUE   LLM_QWEN3*    --    1  48  1000g 336:0 Q   -- \n")
 
 
 def test_table_output_is_a_failed_query_not_a_crash():

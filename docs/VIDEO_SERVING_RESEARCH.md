@@ -364,7 +364,7 @@ model_type     = "video_gen"
 hf_repo        = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 parameters_b   = 14
 dtype          = "bf16"
-weights_dir    = "/MODEL_STORE/llm-models/wan2.1-t2v-14b"
+weights_dir    = "/SCRATCH_STORE/llm-models/wan2.1-t2v-14b"
 
 [backend]
 name           = "vllm"              # reuse existing vllm backend

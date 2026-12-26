@@ -1,0 +1,24 @@
+# Runtime fingerprint: the paths whose content defines what a gateway deployment
+# RUNS. One definition, two consumers:
+#   * the dashboard computes it from git for the SHA each gateway reports, so a
+#     side whose repository commit differs only in docs or dashboard files is not
+#     reported as skewed;
+#   * the gateway (v0.3.56+) reports it on /health from its own checkout: the
+#     code subset captured at startup, and every runtime path as it is on disk,
+#     which also catches uncommitted runtime changes and a pending restart.
+# Lives under gateway/ because the tag deploy on the primary only checks out
+# owned paths (gateway/ scripts/ pbs/ models/ ...); a root-level file never lands.
+# Fingerprint = sha256 over sorted "<path> <git blob id>" lines for every tracked
+# file under these paths (directories are recursive). Edit with care: changing
+# this list changes every fingerprint.
+gateway/llm_gateway
+gateway/pyproject.toml
+gateway/requirements.lock
+pbs/worker.pbs
+pbs/worker_multi.pbs
+pbs/_backends
+scripts/worker_submit.sh
+scripts/worker_status.sh
+scripts/worker_stop.sh
+scripts/cluster
+models

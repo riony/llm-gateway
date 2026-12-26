@@ -159,9 +159,9 @@ def test_old_job_sweep_never_deletes_a_newer_claim(tmp_path):
 
 def test_lease_owner_carries_the_claim_and_release_matches_it():
     from llm_gateway.db import leases as L
-    reg = WorkerRegistry(cfg=_cfg(postgres_dsn="postgresql://x", submit_lease_mode="enforce", gateway_id="GATEWAY_HOST.7"),
+    reg = WorkerRegistry(cfg=_cfg(postgres_dsn="postgresql://x", submit_lease_mode="enforce", gateway_id="gateway-a.7"),
                          ssh=SimpleNamespace())
-    reg._marker_claim = AsyncMock(side_effect=lambda served, claim_id=None: {"gateway_id": "GATEWAY_HOST.7", "claim_id": claim_id})
+    reg._marker_claim = AsyncMock(side_effect=lambda served, claim_id=None: {"gateway_id": "gateway-a.7", "claim_id": claim_id})
     reg._marker_release = AsyncMock()
     acquired, released = [], []
 
@@ -175,16 +175,16 @@ def test_lease_owner_carries_the_claim_and_release_matches_it():
     with patch.object(L, "acquire", AsyncMock(side_effect=acquire)), patch.object(L, "release", AsyncMock(side_effect=release)):
         payload = _run(reg.claim_submit_marker("glm-5.3"))
         _run(reg.release_submit_marker("glm-5.3", payload))
-    assert acquired == [f"GATEWAY_HOST.7#{payload['claim_id']}"] and released == acquired
+    assert acquired == [f"gateway-a.7#{payload['claim_id']}"] and released == acquired
 
 
 def test_lease_payload_and_orphan_pid_parse_understand_claim_ids():
     from llm_gateway.db import leases as L
-    lease = L.Lease(served_name="m", slot=0, owner="GATEWAY_HOST.3397126#ab12", grp=None, acquired_at=1, expires_at=2)
+    lease = L.Lease(served_name="m", slot=0, owner="gateway-a.3397126#ab12", grp=None, acquired_at=1, expires_at=2)
     p = WorkerRegistry._lease_as_payload(lease)
-    assert p["gateway_id"] == "GATEWAY_HOST.3397126" and p["claim_id"] == "ab12"
-    assert L.owner_pid("GATEWAY_HOST.3397126#ab12") == 3397126
-    assert L.owner_pid("GATEWAY_HOST.3397126") == 3397126
+    assert p["gateway_id"] == "gateway-a.3397126" and p["claim_id"] == "ab12"
+    assert L.owner_pid("gateway-a.3397126#ab12") == 3397126
+    assert L.owner_pid("gateway-a.3397126") == 3397126
     assert L.owner_pid("garbage") is None
 
 
@@ -236,6 +236,7 @@ def test_prewalltime_submit_failure_releases_only_its_own_claim():
                          ssh=SimpleNamespace())
     reg.refresh = AsyncMock(return_value={"1": _wi(1)})
     reg.find_pending_submit = AsyncMock(return_value=None)
+    reg.find_inflight_job = AsyncMock(return_value=None)   # v0.3.63: loop defers to PBS too
     reg._walltime_seconds_for = lambda served, w: 3600
     reg._worker_remaining_seconds = lambda w, s: 60.0
     payload = {"gateway_id": "g", "claim_id": "c1"}
@@ -430,7 +431,7 @@ def test_admin_token_issue_does_not_stall_the_event_loop(test_env):
 
 # ============================================================ 6: memory in exact KiB
 def _node(total_kib, used_kib, cpus=40):
-    return json.dumps({"nodes": {"g01": {"state": "free", "resources_available": {
+    return json.dumps({"nodes": {"node01": {"state": "free", "resources_available": {
         "ngpus": 8, "ncpus": 100, "Qlist": "SCHEDULER_QUEUE", "mem": f"{total_kib}kb"}, "resources_assigned": {
         "ngpus": 7, "ncpus": 100 - cpus, "mem": f"{used_kib}kb"}}}})
 
@@ -457,3 +458,9 @@ def test_duplicate_guard_matches_a_renamed_group_launch_toml():
     spec = SimpleNamespace(name="qwen3-4b", served_name="qwen3-4b", toml_path=base)
     got = _run(reg.find_inflight_job(spec, "course-101"))
     assert got is not None and got["jobid"] == "7.PBS_SERVER"
+
+
+@pytest.fixture(autouse=True)
+def _writable_job_control_for_mocked_store(monkeypatch):
+    # Store semantics are faked in this module; outage guards have their own suite.
+    monkeypatch.setattr("llm_gateway.job_control.probe_writable", AsyncMock())

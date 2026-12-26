@@ -117,11 +117,49 @@ Backups: `scripts/ops/llmgw-pg-backup` nightly 03:30 → head
 `scripts/chaos/drill_pg_primary_loss.sh` (run against the standby; production
 only in a change window). **Production mirror ON since v0.3.7 (2026-09-07).** `/health.postgres` on GATEWAY_HOST
 must read `enabled: true, connected: true`. Tools (run on GATEWAY_HOST, in the venv):
-`gateway-admin pg-backfill` (idempotent; safe any time) and `gateway-admin
+`gateway-admin pg-backfill` and `gateway-admin
 pg-parity` (exit 1 on mismatch). Nightly: backup 03:30, parity 03:35 — check
-`~/.local/log/llmgw-pg-parity.log` for `PARITY OK`. **Never run the DB test
+`~/.local/log/llmgw-pg-parity.log` for `PARITY OK`. **`pg-backfill` is idempotent but
+not harmless:** it copies every local row Postgres lacks into the ledger, including rows
+that never were requests (2026-11-03: a test run wrote 28 synthetic rows into the
+standby's live usage.db). Review the rows first and get the owner's approval
+(`PRIORITY_HISTORY_READINESS.md`, repair steps); `pg-mirror-gaps` lists only the 6 h
+scoring window, the backfill takes all of them. **usage.db** keeps its WAL while a
+gateway runs (v0.8.0, one long-lived writer): copy it only with
+`sqlite3 usage.db ".backup COPY"`, never with `cp`, and never move or replace it under a
+running gateway. **Token mirror repair (token-sync, 2026-11).** `tokens.json` and its
+`.audit` stay authoritative. `gateway-admin` token changes made directly on a host do not
+reach Postgres, and the live queue can drop writes; the gateway's token reconciler
+(`[postgres] token_reconcile`, configured primary only, every 60 s) converges Postgres to the
+file. In `observe` (the default) it only reports on `/health.postgres.token_reconcile`. In `on`
+(needs `token_audit_since`, a whole second in the past; otherwise it runs as `observe` with
+`ConfigError`) it upserts token rows (a revocation in Postgres is never cleared,
+a prefix's hash is never replaced), delivers audit lines dated from the cutoff, and re-applies a
+Postgres revocation to a restored `tokens.json` (logged as `revoke_reapplied`). Audit lines
+before the cutoff are delivered only by `gateway-admin pg-audit-reconcile`: dry run first
+(lists the missing lines and the file's sha256), then
+`--apply --expect N --file-sha256 HEX --reason TEXT`, which appends one `audit_reconcile`
+provenance line and inserts all lines in one transaction. Rows in `token_audit` without a
+`src_hash` suspend all audit delivery until resolved. `purge-revoked` now keeps any revocation
+Postgres does not hold yet (same prefix and hash) and refuses when Postgres is unreachable.
+Token mutations and `pg-backfill`/`pg-audit-reconcile` are refused on a configured standby
+(a promoted standby may change tokens, with a warning: Postgres never sees them).
+`pg-backfill` no longer imports audit lines. `pg-parity` compares tokens and audit lines by
+identity and names each difference (prefixes, field names, line numbers; never hashes).
+In `on`, a direct CLI change reaches Postgres within about 90 s plus the pass time (30 s audit
+grace, 60 s poll). **Which config `gateway-admin` reads (after v0.8.10):** one file, `--config`, else
+`$LLM_GATEWAY_CONFIG`, else `~/.config/llm-gateway/config.toml`; never `./config.toml`
+implicitly (a stale dev copy in `gateway/` on both hosts was read first up to v0.8.10 and
+defeated the standby guard from that directory: on v0.8.10 always pass `--config`). A missing
+or invalid explicit config, or an unparseable canonical one, is refused (exit 2). **Parity under
+load:** counts, maximum ids and checksums are separate queries, so a line can differ for a
+moment while requests are in flight; run it again (read-only) before diagnosing. A difference
+that persists needs row-level review, never an automatic backfill.
+**Never run the DB test
 suite against the primary** — it truncates; use the loopback throwaway
-(`docker llmgw-pg-test`, :5433). Secrets go to psql via `\set` on stdin or
+(`docker llmgw-pg-test`, :5433). **On a host with a live `~/.config/llm-gateway`** (the
+standby, any gateway host) run tests only through the launcher: from `gateway/`,
+`../scripts/dev/pytest-isolated -q tests`: it masks the config directory and `~/.ssh` with bubblewrap (v0.8.1). Secrets go to psql via `\set` on stdin or
 `PGPASSWORD`, never in `-c` strings (they echo on error).
 
 **The pull script lives in the repo** at `scripts/ops/llm-gateway-pull` (installed copy:
@@ -145,7 +183,7 @@ drill passes. In enforce, a DB outage falls back to markers (counted as `fallbac
 ready worker exists for the served name in G *or its consented sharing providers*, and
 no live forward to such a worker exists whose PBS job is still alive. A forward whose
 owner group is missing from the loaded config counts as shareable (refuse to double
-up on unknown ownership). The shared storage scrape reports per-file read failures as
+up on unknown ownership). The file scrape reports per-file read failures as
 `/health.registry.read_errors` and a `registry: could not read <file>` WARNING; the
 last-known entry is carried forward for that cycle. A rising `read_errors` with no
 duplicates is the guard working; a `submitting new worker` line for a served name
@@ -183,7 +221,7 @@ The secret is a 0600 file that must exist at the SAME path on GATEWAY_HOST (loca
 the gateway) and in the cluster NFS home (read by the job) — it is passed to the job
 as a PATH, never a value (`qstat -f` shows the PBS environment to other users). The
 worker's curl MUST use `--no-alpn` (GOTCHAS #36). Rows land in Postgres `workers`
-with `source='self'`; the gateway's refresh() compares them against the shared storage scrape
+with `source='self'`; the gateway's refresh() compares them against the file scrape
 (`/health.registry`: agree/disagree/last_diff; `fs_only` = workers on shared storage that have
 not self-registered — legacy boots — and must be 0 before enforce). `registry_mode = enforce` makes the
 DB the registry and takes the read off the SSH ControlMaster (R1) — flip only after a

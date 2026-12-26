@@ -1,0 +1,34 @@
+# B2.0 contract probe arm (scripts/probes/b2_contract). NOT a production model: the medium (scheduler as deployed: fcfs)
+# tier's exact image with a small vision model, one running slot, synthetic prompts only.
+# Parsed by worker.pbs's own TOML reader and launched by the production backend code.
+[model]
+name         = "b2c-vllm-fcfs"
+hf_repo      = "google/gemma-3-4b-it"
+weights_dir  = "/MODEL_STORE/llm-models/gemma-3-4b-it"
+
+[backend]
+name           = "vllm"
+min_version    = "v0.31.0"
+container      = "/MODEL_STORE/llm-apps/containers/vllm-v0.31.0.sif"
+container_home = "/MODEL_STORE/llm-apps/containers/vllm-v0.31.0.sif"
+
+[pbs]
+project       = "PBS_PROJECT"
+queue         = "SCHEDULER_QUEUE"
+nodes         = 1
+gpus_per_node = 1
+walltime      = "01:45:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 16384
+trust_remote_code      = true
+gpu_memory_utilization = 0.60
+max_num_seqs           = 1        # one slot: queued requests are ordered by the engine
+custom_args            = ""
+sglang_env = ["ENFORCE_EAGER=0", "LINEAR_BACKEND=auto", "READY_TIMEOUT_S=1800"]
+
+[gateway]
+idle_timeout_minutes = 0
+served_model_name    = "b2c-probe"

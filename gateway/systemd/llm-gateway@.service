@@ -4,10 +4,12 @@
 # SO_REUSEPORT (the gateway opens the socket itself, see main.serve). Exactly one
 # is enabled at a time; a deploy or cert rotation is a HAND-OVER, not a restart:
 #   scripts/ops/llm-gateway-ctl handover
-# starts the idle instance, waits until it has bound the port (which happens only
-# after its startup — DB, SSH master — succeeded), checks health, then stops the
-# old one. The old one drains: no new connections, in-flight requests finish for
-# up to graceful_shutdown_seconds (config, default 300), then it exits.
+# starts the idle instance, waits until its own process LISTENS on the port (it
+# binds at start but listens only after its startup — DB, SSH master — and, while
+# priority readiness is in force, its priority history: docs/HANDOVER_READINESS.md),
+# checks health, then stops the old one. The old one drains: no new connections,
+# in-flight requests finish for up to graceful_shutdown_seconds (config, default
+# 300), then it exits. No new unit setting is needed for this (comment only).
 #
 # KillMode=process is REQUIRED: the SSH ControlMaster (ssh -MNf) is a child in
 # this cgroup and is SHARED with the successor instance through the ControlPath

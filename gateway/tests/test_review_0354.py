@@ -40,34 +40,22 @@ def _local_reg(tmp_path, **cfgkw):
     return reg, calls
 
 
-# ============================================================ 1: the DB-down fallback
+# The old DB-down fallback is intentionally gone: no marker or compensation is
+# needed when the store refuses the claim before any cluster write.
 @pytest.mark.parametrize("mode", ["enforce", "shadow"])
-def test_a_lost_reply_in_the_database_down_fallback_leaves_no_phantom_marker(tmp_path, mode):
+def test_database_down_never_attempts_marker_or_compensation(tmp_path, mode):
+    from llm_gateway.job_control import ControlUnavailable
     reg, calls = _local_reg(tmp_path, submit_lease_mode=mode, postgres_dsn="postgresql://down")
-    calls["lose_reply_on_mv"] = True
-    with patch.object(L, "acquire", AsyncMock(side_effect=L.LeaseError("connection refused"))), \
-            patch.object(L, "find", AsyncMock(side_effect=L.LeaseError("connection refused"))):
-        with pytest.raises(TimeoutError):
-            _run(reg.claim_submit_marker("glm-5.3"))
-        assert not Path(reg._marker_path("glm-5.3")).exists(), "a claim that never happened must leave no marker"
-        assert _run(reg.find_pending_submit("glm-5.3")) is None
-    assert reg._job_claims == {}
-    assert reg.lease_stats["db_errors"] >= 1                      # the outage is still counted
-
-
-def test_the_fallback_keeps_tracking_when_the_cleanup_also_fails(tmp_path):
-    reg, calls = _local_reg(tmp_path, submit_lease_mode="enforce", postgres_dsn="postgresql://down")
-    reg._marker_claim = AsyncMock(side_effect=TimeoutError("reply lost"))
-    reg._marker_release = AsyncMock(side_effect=TimeoutError("head still unreachable"))
-    with patch.object(L, "acquire", AsyncMock(side_effect=L.LeaseError("connection refused"))):
-        with pytest.raises(TimeoutError):
-            _run(reg.claim_submit_marker("glm-5.3"))
-    assert [k for k in reg._job_claims if k.startswith("nojob:glm-5.3:")]
+    reg._marker_claim = AsyncMock()
     reg._marker_release = AsyncMock()
-    reg.refresh = AsyncMock(return_value={})
-    with patch.object(L, "release", AsyncMock(return_value=True)):     # the head and DB are back
-        assert _run(reg._sweep_job_claims()) == 1
-    assert reg._job_claims == {}
+    with patch("llm_gateway.job_control.probe_writable", AsyncMock()), \
+         patch.object(L, "acquire", AsyncMock(side_effect=L.LeaseError("connection refused"))):
+        with pytest.raises(ControlUnavailable):
+            _run(reg.claim_submit_marker("glm-5.3"))
+    reg._marker_claim.assert_not_awaited()
+    reg._marker_release.assert_not_awaited()
+    assert reg._job_claims == {} and calls["n"] == 0
+    assert reg.lease_stats["db_errors"] == 1
 
 
 def test_the_ordinary_claim_paths_are_unchanged(tmp_path):

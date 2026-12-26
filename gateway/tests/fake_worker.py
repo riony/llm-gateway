@@ -16,6 +16,8 @@ class FakeWorker:
                  completion_tokens: int = 5, status: int = 200, delay: float = 0.0):
         self.chunks, self.prompt_tokens, self.completion_tokens = chunks, prompt_tokens, completion_tokens
         self.status, self.delay = status, delay
+        self.error_body: dict | None = None     # the JSON answered with a non-200 status
+        self.send_usage = True                  # False: a 200 that reports no usage
         self.requests: list[dict] = []          # every body the gateway forwarded
         fw = self
 
@@ -34,7 +36,8 @@ class FakeWorker:
                 fw.requests.append({"path": self.path, "body": body,
                                     "headers": dict(self.headers)})
                 if fw.status != 200:
-                    self._json(fw.status, {"error": f"fake worker status {fw.status}"})
+                    self._json(fw.status, fw.error_body if fw.error_body is not None
+                               else {"error": f"fake worker status {fw.status}"})
                     return
                 if fw.delay:
                     time.sleep(fw.delay)
@@ -54,7 +57,7 @@ class FakeWorker:
                         self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode()); self.wfile.flush()
                     fin = {"id": "fake", "object": "chat.completion.chunk", "model": body.get("model"),
                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
-                           "usage": usage}
+                           **({"usage": usage} if fw.send_usage else {})}
                     self.wfile.write(f"data: {json.dumps(fin)}\n\n".encode())
                     self.wfile.write(b"data: [DONE]\n\n"); self.wfile.flush()
                 else:
@@ -63,7 +66,7 @@ class FakeWorker:
                                      "choices": [{"index": 0, "finish_reason": "stop",
                                                   "message": {"role": "assistant",
                                                               "content": "tok0 tok1 tok2"}}],
-                                     "usage": usage})
+                                     **({"usage": usage} if fw.send_usage else {})})
 
             def _json(self, code, obj):
                 data = json.dumps(obj).encode()

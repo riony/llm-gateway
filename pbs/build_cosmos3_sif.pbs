@@ -19,7 +19,7 @@ apptainer pull --force "$STAGE" docker://vllm/vllm-omni:cosmos3
 echo "staged size: $(du -h "$STAGE" | cut -f1)"
 echo "=== verify the staged SIF actually mounts + runs ==="
 apptainer exec "$STAGE" python3 -c "print('SIF_MOUNT_OK')" || { echo SIF_BROKEN; exit 1; }
-echo "=== copy to projects_vol + verify size matches ==="
+echo "=== copy to SHARED_STORAGE + verify size matches ==="
 cp "$STAGE" "$DEST"
 s1=$(stat -c%s "$STAGE"); s2=$(stat -c%s "$DEST")
 echo "staged=$s1 dest=$s2"

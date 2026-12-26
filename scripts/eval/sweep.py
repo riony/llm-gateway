@@ -184,7 +184,7 @@ def _state_lock():
     Closes the TOCTOU race in save_state(): a per-model sweep holds this kernel
     flock for the whole read->merge->replace cycle, so concurrent sweeps can't
     read the same snapshot and clobber each other's cross-model update. Held
-    only for a local file read+write (microseconds) — never across the GATEWAY_HOST
+    only for a local file read+write (microseconds) — never across the gateway-a
     scp push or any network I/O.
     """
     lock_path = STATE.with_suffix(".json.lock")
@@ -238,13 +238,13 @@ def save_state(state, owned_models=None):
 
 
 # Dashboard CP0.2 (PLAN_MLOPS_DASHBOARD.md): sweep-state.json is UNTRACKED, so
-# GATEWAY_HOST's `git reset --hard` deploy pull can never ship it. The gateway-side
+# gateway-a's `git reset --hard` deploy pull can never ship it. The gateway-side
 # benchmark board (/v1/admin/benchmarks, CP2) reads this pushed copy instead.
 # Best-effort by design: a dead link must never fail a benchmark task, so any
 # error is one warning line and the sweep continues (the board just goes stale).
 _G001_STATE_DEST = os.environ.get(
     "SWEEP_STATE_PUSH_DEST",
-    "CLUSTER_USER@GATEWAY_IP:/home/CLUSTER_USER/llm-gateway/docs/benchmarks/sweep-state.json",
+    "svc-llmgw@GATEWAY_IP:/home/CLUSTER_USER/llm-gateway/docs/benchmarks/sweep-state.json",
 )
 # Throttle for the CP0.2 state push: min seconds between scps (burst of quick
 # task completions must not fire a scp per save).
@@ -272,7 +272,7 @@ def _push_state_to_g001():
         )
         _LAST_PUSH_TS = now
     except Exception as e:
-        print(f"  WARN: state push to GATEWAY_HOST failed (non-fatal, board goes stale): {e}")
+        print(f"  WARN: state push to gateway-a failed (non-fatal, board goes stale): {e}")
 
 
 def _provenance_for(spec: dict, concurrency: int) -> dict:

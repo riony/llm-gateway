@@ -1,0 +1,70 @@
+# QWEN PHASE 2026-11-04 (fingerprinting model-collection program):
+# container -> sglang-qwen38.sif (Qwen3_5 arch class; the standard
+# sglang.sif is a 24-byte stub on the head and cannot boot), queue
+# SCHEDULER_QUEUE_DEDICATED (matching the other persistent gateway workers), walltime
+# 504h (phase horizon ~2026-11-24), idle_timeout 0 (always-on until
+# the measured windows; owner qdel is the withdrawal path).
+# Qwen3.8-27B FP8 — multimodal (Qwen3_5ForConditionalGeneration). vision_config present.
+# Downloaded 2026-08-16 on dm1, 29G / 66 shards. SAME arch class as qwen3.8-2.4t's
+# text sibling but the -27b is the multimodal Qwen3_5ForConditionalGeneration.
+# Use the qwen38 SGLang image (bundles the Qwen3.5-class impl — same container that
+# made Qwen3_5MoeForCausalLM work for the 2.4T).
+#
+# SIZING: 29G FP8 fits very comfortably on one H200. 1 node, 1 GPU.
+
+[model]
+name           = "qwen3.8-27b-fp8"
+display_name   = "Qwen3.8 27B (FP8, multimodal)"
+hf_repo        = "Qwen/Qwen3.8-27B-FP8"
+parameters_b   = 27
+dtype          = "fp8"
+weights_dir    = "/MODEL_STORE/llm-models/qwen3.8-27b-fp8"
+# Server-side default injected by the gateway when a client omits reasoning_effort.
+# Qwen3.8's effort scale is xhigh/medium/low (NOT DeepSeek/Kimi's low/high/max).
+# xhigh so the server default matches benchmark_gen_kwargs (no divergence between
+# what benchmarks declare and what interactive clients get).
+# Probe 2026-08-27 — measured on ONE prompt (7^2026 mod 13, temperature=0),
+# non-monotonic, revisit if broader evidence appears: effort selects reasoning
+# STRATEGY, not volume (xhigh was most concise at 274 tok, medium longest at
+# 355 tok) and gsm8k accuracy was unaffected (the earlier 0.72 gap was an
+# until=['Question:'] stop-collision, not effort).
+reasoning_effort_default = "xhigh"
+
+[backend]
+name           = "sglang"
+min_version    = "qwen38"
+container      = "/SHARED_STORAGE/applications/containers/sglang-qwen38.sif"
+container_home = "/SHARED_STORAGE/applications/containers/sglang-qwen38.sif"
+
+[pbs]
+project        = "PBS_PROJECT"
+queue          = "SCHEDULER_QUEUE_DEDICATED"
+nodes          = 1
+gpus_per_node  = 1
+ncpus          = 12   # was 32 (2026-11-04): node04 co-tenancy with the dsv41 SGLang twin leaves 28 free cpus; 12 matches the qwen3.5-27b class
+mem            = "250gb"
+walltime       = "504:00:00"
+
+[backend_args]
+tensor_parallel_size   = 1
+pipeline_parallel_size = 1
+max_model_len          = 65536
+trust_remote_code      = true
+gpu_memory_utilization = 0.85
+kv_cache_dtype         = "fp8_e4m3"
+enable_metrics         = true
+
+reasoning_parser       = "qwen3"
+tool_call_parser       = "auto"
+# Qwen3.8 effort scale is xhigh/medium/low (NOT low/high/max like DeepSeek/Kimi).
+benchmark_gen_kwargs   = "until=[],max_gen_toks=32768,reasoning_effort=xhigh"
+
+custom_args = ""
+
+[gateway]
+idle_timeout_minutes   = 0
+served_model_name      = "qwen3.8-27b-fp8"
+# B2.2 (docs/B2_PRIORITY.md, owner-approved 2026-10-22): routes open to free-scheme accounts.
+# Measured on this image (docs/B2_ENGINE_CONTRACT.md 3.1): body priority on chat and
+# completions; /v1/messages and /v1/responses carry none, so they stay closed.
+scheme_routes          = ["v1/chat/completions", "v1/completions"]

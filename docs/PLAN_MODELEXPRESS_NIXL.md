@@ -34,12 +34,12 @@ all nodes share the same compiled caches.
 ```bash
 # PBS job: 4×H200, 30 min walltime
 # Set cache dirs to shared storage
-export SGLANG_DG_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-flash/dg
-export TRITON_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-flash/triton
-export FLASHINFER_WORKSPACE_BASE=/MODEL_STORE/sglang_cache/deepseek-v4-flash/flashinfer
+export SGLANG_DG_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/dg
+export TRITON_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/triton
+export FLASHINFER_WORKSPACE_BASE=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/flashinfer
 
 python3 -m sglang.compile_deep_gemm \
-    --model-path /MODEL_STORE/llm-models/deepseek-v4-flash \
+    --model-path /SCRATCH_STORE/llm-models/deepseek-v4-flash \
     --tp 4 --trust-remote-code --context-length 524288 \
     --kv-cache-dtype fp8_e4m3
 ```
@@ -49,12 +49,12 @@ python3 -m sglang.compile_deep_gemm \
 ```bash
 # PBS job: 4×H200, 15 min walltime
 # Same cache dirs — should skip JIT compilation entirely
-export SGLANG_DG_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-flash/dg
-export TRITON_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-flash/triton
-export FLASHINFER_WORKSPACE_BASE=/MODEL_STORE/sglang_cache/deepseek-v4-flash/flashinfer
+export SGLANG_DG_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/dg
+export TRITON_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/triton
+export FLASHINFER_WORKSPACE_BASE=/SCRATCH_STORE/sglang_cache/deepseek-v4-flash/flashinfer
 
 python3 -m sglang.launch_server \
-    --model-path /MODEL_STORE/llm-models/deepseek-v4-flash \
+    --model-path /SCRATCH_STORE/llm-models/deepseek-v4-flash \
     --tp 4 --context-length 524288 --kv-cache-dtype fp8_e4m3 \
     --mem-fraction-static 0.90 --trust-remote-code
 ```
@@ -65,12 +65,12 @@ python3 -m sglang.launch_server \
 
 ```bash
 # Pre-compile: 16×H200, 45 min walltime
-export SGLANG_DG_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-pro-fp8/dg
-export TRITON_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-pro-fp8/triton
-export FLASHINFER_WORKSPACE_BASE=/MODEL_STORE/sglang_cache/deepseek-v4-pro-fp8/flashinfer
+export SGLANG_DG_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-pro-fp8/dg
+export TRITON_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-pro-fp8/triton
+export FLASHINFER_WORKSPACE_BASE=/SCRATCH_STORE/sglang_cache/deepseek-v4-pro-fp8/flashinfer
 
 python3 -m sglang.compile_deep_gemm \
-    --model-path /MODEL_STORE/llm-models/deepseek-v4-pro-fp8 \
+    --model-path /SCRATCH_STORE/llm-models/deepseek-v4-pro-fp8 \
     --tp 8 --pp-size 2 --nnodes 2 --trust-remote-code \
     --context-length 1048576 --kv-cache-dtype fp8_e4m3
 ```
@@ -80,11 +80,11 @@ python3 -m sglang.compile_deep_gemm \
 ### Step 0.4: Repeat for DSV4 Pro FP4 (single-node, 8 GPUs)
 
 ```bash
-export SGLANG_DG_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-pro/dg
-export TRITON_CACHE_DIR=/MODEL_STORE/sglang_cache/deepseek-v4-pro/triton
+export SGLANG_DG_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-pro/dg
+export TRITON_CACHE_DIR=/SCRATCH_STORE/sglang_cache/deepseek-v4-pro/triton
 
 python3 -m sglang.compile_deep_gemm \
-    --model-path /MODEL_STORE/llm-models/deepseek-v4-pro \
+    --model-path /SCRATCH_STORE/llm-models/deepseek-v4-pro \
     --tp 8 --moe-runner-backend flashinfer_mxfp4 \
     --trust-remote-code --context-length 524288 \
     --kv-cache-dtype fp8_e4m3 --disable-cuda-graph
@@ -132,11 +132,11 @@ modelexpress-server --config mx.yaml &
 
 ```bash
 # Replica 1 (bootstrap from shared storage):
-SGLANG_DG_CACHE_DIR=/MODEL_STORE/.../flash/dg \
+SGLANG_DG_CACHE_DIR=/SCRATCH_STORE/.../flash/dg \
 MX_METADATA_BACKEND=redis \
 MX_P2P_METADATA=1 \
 python3 -m sglang.launch_server \
-    --model-path /MODEL_STORE/.../deepseek-v4-flash \
+    --model-path /SCRATCH_STORE/.../deepseek-v4-flash \
     --load-format remote_instance \
     --modelexpress-config '{"url":"http://head:8001","transport":"nixl"}' \
     --tp 4 ...

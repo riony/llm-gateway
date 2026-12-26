@@ -54,8 +54,12 @@ PY
         host=$(python3 -c "import json;d=json.load(open('$f'));print(d.get('host',''))")
         port=$(python3 -c "import json;d=json.load(open('$f'));print(d.get('port',''))")
         if [ -n "${host}" ] && [ -n "${port}" ] && [ "${host}" != "pending" ]; then
-            if curl -fsS --max-time 3 "http://${host}:${port}/v1/models" >/dev/null 2>&1; then
+            # B2a: a keyed worker answers 401 without its key -- reachable, and protected
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 "http://${host}:${port}/v1/models" 2>/dev/null || true)"
+            if [ "${code}" = "200" ]; then
                 echo "  /v1/models : OK"
+            elif [ "${code}" = "401" ]; then
+                echo "  /v1/models : OK (keyed: refuses requests without the worker key)"
             else
                 echo "  /v1/models : UNREACHABLE"
             fi

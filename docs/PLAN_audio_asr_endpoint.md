@@ -51,11 +51,11 @@ Implements `meralion_asr_{setup_env,launch_server,wait_server_ready,cleanup}` pl
 
 - **setup_env:** `module load apptainer/1.4.1 squashfuse/0.5.2`, `CUDA_VISIBLE_DEVICES=0`
   (PBS exports the UUID form), overlay path from `toml_section_get backend_args python_overlay`
-  (default `/MODEL_STORE/llm-models/meralion_pkgs`).
+  (default `/SCRATCH_STORE/llm-models/meralion_pkgs`).
 - **launch_server:**
   ```
   INTERNAL_PORT=<free 127.0.0.1 port picked now>
-  apptainer exec --nv --bind /MODEL_STORE:/MODEL_STORE --bind /SHARED_STORAGE:/SHARED_STORAGE \
+  apptainer exec --nv --bind /SCRATCH_STORE:/SCRATCH_STORE --bind /SHARED_STORAGE:/SHARED_STORAGE \
       --env PYTHONPATH=$OVERLAY --env PYTHONNOUSERSITE=1 $VLLM_SIF \
       python3 -m meralion_3_asr.serve serve --model $WEIGHTS \
         --served-model-name $SERVED_NAME --host $HEAD_IP --port $PORT \

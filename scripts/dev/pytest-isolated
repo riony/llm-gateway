@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# pytest-isolated — run the gateway tests behind a filesystem boundary (v0.8.1).
+#
+# Use it on any host that holds a live ~/.config/llm-gateway (the standby, a gateway host, a
+# workstation with real tokens or keys). bubblewrap mounts empty tmpfs over the real config
+# directory and ~/.ssh for the test process tree only, so no test, child process or
+# descriptor-relative call can read or change the live ledger, role file, tokens, keys or SSH
+# material; the running gateway is unaffected. 2026-11-03: two suite runs under the real HOME
+# wrote 28 synthetic rows into the standby's live usage.db. Inside, tests/conftest.py still
+# applies its own guard (temp HOME, the gateway's environment dropped, audit hook).
+#
+#   usage: ../scripts/dev/pytest-isolated [pytest args]      run from gateway/
+#   env:   PYTHON (default python3); LLMGW_ISOLATE_HOME (an extra home to mask, for testing
+#          this script)
+# Masked: .config/llm-gateway and .ssh under the passwd home, the incoming HOME and
+# LLMGW_ISOLATE_HOME. It refuses to run (exit 2) when the passwd home cannot be found, a home
+# is not an absolute directory, or a masked directory is not empty inside the boundary.
+set -uo pipefail
+die() { echo "pytest-isolated: $*" >&2; exit 2; }
+
+command -v bwrap >/dev/null || die "bubblewrap (bwrap) is required"
+PY=${PYTHON:-python3}
+PW_HOME=$(getent passwd "$(id -u)" | cut -d: -f6) || die "cannot look up the passwd home"
+[ -n "$PW_HOME" ] || die "cannot look up the passwd home"
+HOMES=("$PW_HOME")
+[ -n "${HOME:-}" ] && HOMES+=("$HOME")
+[ -n "${LLMGW_ISOLATE_HOME:-}" ] && HOMES+=("$LLMGW_ISOLATE_HOME")
+MASK=()
+for h in "${HOMES[@]}"; do
+  case "$h" in /*) ;; *) die "home '$h' is not an absolute path" ;; esac
+  [ -d "$h" ] || die "home '$h' is not a directory"
+  for d in "$h/.config/llm-gateway" "$h/.ssh"; do
+    if [ -L "$d" ] && [ ! -e "$d" ]; then die "$d is a dangling symlink"; fi
+    [ -e "$d" ] || continue
+    r=$(readlink -f "$d") || die "cannot resolve $d"
+    seen=
+    for m in "${MASK[@]}"; do [ "$m" = "$r" ] && seen=1; done
+    [ -n "$seen" ] || MASK+=("$r")
+  done
+done
+ARGS=(--bind / / --dev-bind /dev /dev --proc /proc --die-with-parent)
+for d in "${MASK[@]}"; do ARGS+=(--tmpfs "$d"); done
+
+# Refuse to run unless every masked directory is empty inside the boundary.
+for d in "${MASK[@]}"; do
+  out=$(bwrap "${ARGS[@]}" ls -A "$d" 2>&1) || die "cannot check $d inside the boundary: $out"
+  [ -z "$out" ] || die "$d is not masked; refusing to run the tests"
+done
+
+TEST_HOME=$(mktemp -d -t llmgw-pytest-home.XXXXXX) || die "cannot create a test HOME"
+trap 'rm -rf "$TEST_HOME"' EXIT
+bwrap "${ARGS[@]}" env -u SSH_AUTH_SOCK HOME="$TEST_HOME" LLMGW_TEST_ISOLATED=1 "$PY" -m pytest "$@"

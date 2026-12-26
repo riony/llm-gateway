@@ -48,7 +48,7 @@ users:    id, group_id, username, email, role(owner|member), created_at
 tokens:   id, user_id, prefix, sha256, label, created_at, revoked_at
 usage:    id, ts, token_id, user_id, group_id, model, prompt_tokens,
           completion_tokens, cached_tokens, latency_ms, status
-workers:  (stays on shared shared storage registry — no change; entries gain
+workers:  (stays on shared registry — no change; entries gain
            `group` and `models[]` fields)
 ```
 

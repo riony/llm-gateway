@@ -1,0 +1,29 @@
+# Phase B (B1) free scheme: the group every scheme account (lgu_ token) belongs to.
+# NOT LIVE. Copy to the gateways' groups/ directory only when the owner opens the pilot
+# (gates: pilot cohort, cluster2 read access, SITE Legal/DPO approval of the policy), and in
+# the same change add "scheme-users" to gateway-admin.toml [serving] shared_with (consent is
+# two-sided). Parse both files with tomllib before moving them into place.
+#
+# Route-only by design (the internal user-platform plan): models = [] -- a scheme
+# token is refused (503) if this group can boot anything, and refused if the file is
+# missing (never treated as an ungated group-less caller).
+[group]
+name         = "scheme-users"
+pbs_project  = "PBS_PROJECT"          # never submits; required by the schema
+queue        = "SCHEDULER_QUEUE"
+max_monthly_tokens = 0               # no quota in Phase B (owner, 2026-10-17)
+
+[cluster]
+ssh_user = "CLUSTER_USER"
+ssh_key  = ""
+hf_token_file = ""
+
+[serving]
+models = []                          # no boot rights, ever
+routed_tiers = ["large", "medium", "small"]
+routed_models = []                   # nothing beyond the three tiers
+perpetual = []
+placement = "separate"
+idle_timeout_minutes = 120
+shares_workers_with = ["gateway-admin"]
+[serving.aliases]

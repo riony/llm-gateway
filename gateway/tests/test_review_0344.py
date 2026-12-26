@@ -243,7 +243,8 @@ def test_drain_waits_for_peer_inflight_before_qdel():
     _, st = _run(_drive(reg))
     assert st["phase"] == "done" and st["peer_inflight_at_retire"] == 0
     assert reg._peer_inflight.await_count >= 3
-    reg.stop_worker.assert_awaited_once_with("90000")
+    reg.stop_worker.assert_awaited_once()
+    assert reg.stop_worker.await_args.args == ("90000",)       # v0.5.3: + progress=st
 
 
 def test_unreachable_peer_holds_the_drain_until_timeout_then_records_it():
@@ -277,8 +278,8 @@ def test_shared_marker_written_before_forward_swap_and_removed_at_end():
 
 def test_marker_held_by_another_gateway_refuses_without_submitting():
     reg = _replace_reg({"90000": _wi(90000)})
-    reg._replace_marker_claim = AsyncMock(return_value={"gateway_id": "GATEWAY_HOST.a", "phase": "booting", "new": "90005"})
-    with pytest.raises(RuntimeError, match="already in progress on GATEWAY_HOST.a"):
+    reg._replace_marker_claim = AsyncMock(return_value={"gateway_id": "gateway-a.a", "phase": "booting", "new": "90005"})
+    with pytest.raises(RuntimeError, match="already in progress on gateway-a.a"):
         _run(reg.replace_worker("90000"))
     reg._submit.assert_not_called()
     reg.claim_submit_marker.assert_not_called()
@@ -334,7 +335,7 @@ def test_cohost_replacement_waits_for_every_model_before_retiring():
     reg = _replace_reg(old, cfg=_cohost_cfg(), successor_ready=successor)
     events = []
     reg._open_forward = AsyncMock(side_effect=lambda s, w: events.append(("forward", s)))
-    reg.stop_worker = AsyncMock(side_effect=lambda jid: events.append(("stop", jid)) or {"qdel": "ok", "stopped": True})
+    reg.stop_worker = AsyncMock(side_effect=lambda jid, **kw: events.append(("stop", jid)) or {"qdel": "ok", "stopped": True})
     st0, st = _run(_drive(reg))
     assert st0["models"] == ["gemma-3-12b", "qwen3-4b"]
     assert st["phase"] == "done"
@@ -380,9 +381,13 @@ def test_failure_records_the_phase_it_failed_in():
     reg.stop_worker = AsyncMock(return_value={"qdel": "qdel rc=35: busy", "stopped": False, "error": "job still queued or running"})
     _, st = _run(_drive(reg))
     assert st["phase"] == "failed" and st["failed_at"] == "retiring"
-    assert st["predecessor"] == "still running; routable again"
-    assert "90000" not in reg._retiring
-    assert reg._replace_marker_remove.await_count == 1 and reg._replace_marker_remove.await_args.args[0] == "90000"
+    # v0.5.3 (2026-10-19 default-group-small replacement): a failure AFTER the cutover no longer makes
+    # the predecessor routable again or removes the marker -- it stays excluded everywhere
+    # (a retire_failed marker) and POST .../retire finishes it with the same successor
+    assert st["predecessor"].startswith("excluded from routing") and st["retire_pending"] is True
+    assert "90000" in reg._retire_parked          # (this harness fakes the clock only while driving)
+    assert reg._replace_marker_remove.await_count == 0
+    assert reg._replace_marker_write.await_args.args[1]["phase"] == "retire_failed"
 
 
 # ============================================================ finding 7: confirmed qdel
@@ -394,7 +399,7 @@ def _pbs_reply(state=None, rc=0, err=""):
 
 @pytest.mark.parametrize("reply,expect", [
     (_pbs_reply("R"), False), (_pbs_reply("Q"), False), (_pbs_reply("H"), False),
-    (_pbs_reply("E"), True), (_pbs_reply("F"), True), (_pbs_reply("X"), True),
+    (_pbs_reply("E"), False), (_pbs_reply("F"), True), (_pbs_reply("X"), True),
     (_pbs_reply(rc=153, err="qstat: Unknown Job Id 7.PBS_SERVER"), True),
     (_pbs_reply(rc=15010, err="qstat: cannot connect to server"), None),
     ((255, "", "ssh: connect refused"), None),
@@ -417,7 +422,9 @@ def _stop_reg(gone_seq, qdel_rc=0):
     reg.refresh = AsyncMock(return_value={"7": _wi(7)})
     reg._qdel = AsyncMock(return_value=(qdel_rc, "") if qdel_rc is not None else (None, "ssh down"))
     seq = iter(gone_seq)
-    reg._pbs_job_gone = AsyncMock(side_effect=lambda jid: next(seq))
+    reg._pbs_job_state = AsyncMock(return_value="R")
+    reg._STOP_GRACE_SECONDS = 0
+    reg._pbs_job_state.side_effect = lambda jid: "F" if next(seq, False) else "R"
     reg._finalize_worker_exit = AsyncMock()
     fwd = LocalForward(local_port=40001, served_name="glm-5.3", worker=_wi(7))
     reg._forwards[("glm-5.3", "gateway-admin")] = fwd
@@ -432,21 +439,21 @@ async def _stop(reg, jid="7"):
 def test_qdel_that_leaves_the_job_running_is_not_reported_stopped():
     reg = _stop_reg([False] * 6)
     res = _run(_stop(reg))
-    assert res["stopped"] is False and "still queued or running" in res["error"]
-    assert [c.kwargs.get("force", c.args[1] if len(c.args) > 1 else False) for c in reg._qdel.await_args_list] == [False, True]
+    assert res["stopped"] is False and "could not confirm" in res["error"]
+    assert [c.kwargs.get("force", c.args[1] if len(c.args) > 1 else False) for c in reg._qdel.await_args_list] == [False]
     assert ("glm-5.3", "gateway-admin") in reg._forwards                 # nothing torn down
     rm_calls = [c for c in reg.ssh.exec_remote.await_args_list if "rm -f" in c.args[0][-1]]
     assert rm_calls == []
 
 
-def test_qdel_that_never_ran_does_not_poll_or_clean_up():
+def test_qdel_with_unknown_outcome_does_not_poll_or_clean_up():
     reg = _stop_reg([], qdel_rc=None)
     res = _run(_stop(reg))
     assert res["stopped"] is False and "could not confirm" in res["error"]
-    reg._pbs_job_gone.assert_not_awaited()
+    reg._pbs_job_state.assert_awaited_once_with("7")
 
 
-def test_confirmed_exit_cleans_up_after_a_slow_exit():
+def test_confirmed_exit_cleans_up_after_delete():
     reg = _stop_reg([False, True])
     res = _run(_stop(reg))
     assert res["stopped"] is True

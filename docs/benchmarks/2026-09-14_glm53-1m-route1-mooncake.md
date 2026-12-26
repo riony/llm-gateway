@@ -6,7 +6,7 @@ standalone HiSparse reaches 1M but reuses ~1.6% of prefixes (follow-up TTFT
 ~53 s); the OffloadingConnector keeps ~90% reuse but admission stalls above
 ~450K. Route 1 swaps in `MooncakeStoreConnector`, which the fork lists as a
 validated connector. Test only; production GLM (64591, SGLang) was not touched.
-Job 64666 on g20 (the first attempt, 64661, died in setup: see lessons).
+Job 64666 on node20 (the first attempt, 64661, died in setup: see lessons).
 
 ## Setup
 
@@ -71,7 +71,7 @@ at 503,040 tokens on SGLang.
 
 - `mooncake_master` links `libcuda.so.1`: run it with `apptainer exec --nv`
   (64661 died without it).
-- The head does not mount `/MODEL_STORE`: anything to read from the head goes
+- The head does not mount `/SCRATCH_STORE`: anything to read from the head goes
   under `$HOME`.
 - The metadata server's default port is 8080; the master logs a heartbeat
   every 10 s (~50 MB over 5 h).

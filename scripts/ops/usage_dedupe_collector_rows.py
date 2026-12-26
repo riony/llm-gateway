@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Find (and, with --apply, remove) usage rows duplicated into the ledger by the
 benchboard collector's slice-build bug (2026-08-04 → 2026-09-09; see
-docs/incidents/2026-09-09-usage-ledger-duplicates/).
+the internal incident record of 2026-09-09).
 
 Signature of a collector duplicate: a LATER row (higher id) with identical
 (ts, user, jobid, prompt_tokens, completion_tokens, latency_ms, status, grp,

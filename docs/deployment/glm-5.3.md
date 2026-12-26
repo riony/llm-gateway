@@ -15,7 +15,7 @@
 - 753B total · 78 layers · 256 routed + 1 shared experts (top-8 active) ·
   hidden 6144 · vocab 154880 · **1M context** · native FP8 (e4m3, block 128×128).
 - Weights = **755.66 GB FP8** (141 safetensors shards) at
-  `/MODEL_STORE/llm-models/glm-5.3`.
+  `/SCRATCH_STORE/llm-models/glm-5.3`.
 - **Thinking is always-on at the checkpoint.** `thinking.type: "disabled"` is
   explicitly unsupported in 5.3. `reasoning_effort` levels are `low / high / max`
   (no "xhigh"); **`max` is the default and Z.ai's stated recommendation for

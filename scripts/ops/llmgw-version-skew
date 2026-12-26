@@ -1,9 +1,14 @@
 #!/usr/bin/env bash
 # llmgw-version-skew — are both gateways running the deployed tag? (v0.3.42, 2026-09-16)
 #   usage: llmgw-version-skew [standby-health-url]
-# Compares /health.version AND /health.git_sha on the primary (localhost) and the
-# standby against the deploy checkout's tag and its commit. Exit 0 = level,
-# 1 = skew (version or sha differs), 2 = a gateway is unreachable (not a skew).
+# Compares /health.version and the RUNTIME FINGERPRINT (v0.3.56+; git_sha for older
+# gateways) on the primary (localhost) and the standby against the deploy
+# checkout's tag. A restart_pending gateway is skew. A gateway that reports the
+# fingerprint fields but could not measure them is UNKNOWN, never OK: the SHA
+# fallback is only for gateways that predate the fields (v0.3.57, review 2026-09-25).
+# Exit 0 = level, 1 = skew (version or runtime differs), 3 = unknown (a runtime
+# could not be measured: the tag's or a gateway's), 2 = a gateway is unreachable
+# (not a skew). Precedence when several apply: 1, then 3, then 2.
 # Why: the standby only takes new code on a handover, and v0.3.32–v0.3.40 never
 # reached it (found 2026-09-16 in review: it sat on 0.3.31 for three releases).
 # Cron this after llmgw-drift; the pull log records the result.
@@ -14,24 +19,53 @@ STANDBY=${1:-${LLMGW_STANDBY_HEALTH:-https://<standby-host>:8443/health}}
 tag=$(git -C "$REPO" describe --tags --abbrev=0 2>/dev/null || echo "?")
 want=${tag#v}
 want_sha=$(git -C "$REPO" rev-parse --short "${tag}^{commit}" 2>/dev/null || echo "?")
+want_fp=$(python3 -c "import sys; sys.path.insert(0, '$REPO/gateway')
+from llm_gateway.fingerprint import from_git
+print(from_git('$REPO', '$tag')[0] or '?')" 2>/dev/null || echo "?")
 ver() { curl -sk -m 8 "$1" 2>/dev/null | python3 -c 'import sys,json
 try:
-    d = json.load(sys.stdin); print(d.get("version","?"), d.get("role","?"), d.get("git_sha","?"))
+    d = json.load(sys.stdin)
+    rp = d.get("restart_pending")
+    capable = "runtime_fingerprint" in d or "fingerprint_error" in d
+    err = " ".join(str(d.get("fingerprint_error") or "-").split())
+    print(d.get("version","?"), d.get("role","?"), d.get("git_sha","?"),
+          d.get("runtime_fingerprint") or "-", {True: "yes", False: "no"}.get(rp, "-"),
+          "yes" if capable else "no", err)
 except Exception:
-    print("unreachable ? ?")'; }
-rc=0
+    print("unreachable ? ? - - no -")'; }
+skew=0; unknown=0; unreach=0
 for name in primary standby; do
   url=$PRIMARY; [ "$name" = standby ] && url=$STANDBY
-  read -r v role sha <<<"$(ver "$url")"
-  if [ "$v" = "unreachable" ]; then echo "UNREACHABLE $name ($url)"; [ "$rc" -eq 1 ] || rc=2
-  elif [ "$v" != "$want" ]; then echo "SKEW      $name version $v != deployed $want ($role $sha)"; rc=1
-  elif [ "$sha" != "?" ] && [ "$want_sha" != "?" ] && [ "${sha:0:7}" != "${want_sha:0:7}" ]; then
-    echo "SKEW      $name sha $sha != tag $tag ($want_sha); a handover from a dirty or untagged checkout ($role)"; rc=1
-  else echo "OK        $name $v ($role $sha)"; fi
+  read -r v role sha fp pending capable err <<<"$(ver "$url")"
+  if [ "$v" = "unreachable" ]; then echo "UNREACHABLE $name ($url)"; unreach=1
+  elif [ "$v" != "$want" ]; then echo "SKEW      $name version $v != deployed $want ($role $sha)"; skew=1
+  elif [ "$capable" = yes ]; then
+    # v0.3.56+: judged only by the gateway's own measurement (gateway/runtime-fingerprint.paths).
+    # The SHA is provenance only: a commit that differs from the tag outside runtime paths is not skew.
+    if [ "$fp" = "-" ]; then
+      echo "UNKNOWN   $name runtime fingerprint not measured: $err ($role $sha)"; unknown=1
+    elif [ "$pending" = "yes" ]; then
+      echo "SKEW      $name code on disk differs from the running process: restart pending ($role $sha)"; skew=1
+    elif [ "$pending" = "-" ]; then
+      echo "UNKNOWN   $name restart state not measured: $err ($role $sha)"; unknown=1
+    elif [ "$want_fp" = "?" ]; then
+      echo "UNKNOWN   $name the tag $tag runtime fingerprint could not be computed ($role $sha)"; unknown=1
+    elif [ "$fp" != "$want_fp" ]; then
+      echo "SKEW      $name runtime $fp != tag $tag runtime $want_fp ($role $sha)"; skew=1
+    elif [ "${sha:0:7}" != "${want_sha:0:7}" ]; then
+      echo "OK        $name $v runtime $fp ($role $sha; commit differs from $tag outside runtime paths)"
+    else echo "OK        $name $v runtime $fp ($role $sha)"; fi
+  elif [ "$sha" = "?" ] || [ "$want_sha" = "?" ]; then
+    echo "UNKNOWN   $name no runtime fingerprint (gateway < v0.3.56) and no commit to compare ($role $sha)"; unknown=1
+  elif [ "${sha:0:7}" != "${want_sha:0:7}" ]; then
+    echo "SKEW      $name sha $sha != tag $tag ($want_sha); no runtime fingerprint (gateway < v0.3.56) ($role)"; skew=1
+  else echo "OK        $name $v ($role $sha; gateway < v0.3.56: commit compared, no runtime fingerprint)"; fi
 done
+if [ $skew = 1 ]; then rc=1; elif [ $unknown = 1 ]; then rc=3; elif [ $unreach = 1 ]; then rc=2; else rc=0; fi
 case "$rc" in
   0) echo "VERSION SKEW OK (tag $tag $want_sha)" ;;
   1) echo "VERSION SKEW DETECTED (tag $tag $want_sha): hand over the lagging gateway from a checkout at the tag (scripts/ops/llm-gateway-ctl handover)" ;;
+  3) echo "VERSION SKEW UNKNOWN (tag $tag): a runtime fingerprint could not be measured; not verified" ;;
   *) echo "VERSION SKEW UNKNOWN (tag $tag): a gateway did not answer; not a skew" ;;
 esac
 exit $rc
